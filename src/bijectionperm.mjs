@@ -95,7 +95,8 @@ export class BijectionPerm extends BasePrimitive {
       throw new Error(`${this.constructor.name}: unknown valueType ${this.valueType}`);
     }
     this.mode ??= this.defaultMode;
-    if (!["auto", "walk", "scan"].includes(this.mode)) throw new Error(`${this.constructor.name}: unknown mode ${this.mode}`);
+    if (!["auto", "walk", "scan"].includes(this.mode))
+      throw new Error(`${this.constructor.name}: unknown mode ${this.mode}`);
     this.knownBuffers = this.gather ? ["inputBuffer", "outputBuffer"] : ["outputBuffer"];
     this.workgroupSize = WORKGROUP_SIZE;
     this.datatype = "u32";
@@ -351,7 +352,9 @@ ${
   }
 
   get bytesTransferred() {
-    return this.n * 4 * this.elementWords * (this.gather ? 2 : 1) + (this.resolvedMode === "scan" ? this.tiles * 4 * 3 : 0);
+    return (
+      this.n * 4 * this.elementWords * (this.gather ? 2 : 1) + (this.resolvedMode === "scan" ? this.tiles * 4 * 3 : 0)
+    );
   }
 }
 
