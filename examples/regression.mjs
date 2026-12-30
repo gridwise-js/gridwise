@@ -19,7 +19,7 @@ import { OneSweepSort } from "../src/onesweep.mjs";
 import { MultisplitPerm } from "../src/multisplitperm.mjs";
 import { Multisplit } from "../src/multisplit.mjs";
 import { ShunPerm } from "../src/shunperm.mjs";
-import { FeistelPerm, SwapOrNotPerm, MitchellPerm } from "../src/bijectionperm.mjs";
+import { FeistelPerm, KenslerPerm, SwapOrNotPerm, MitchellPerm } from "../src/bijectionperm.mjs";
 import { SuffixArray, suffixArrayReference, checkSuffixArray } from "../src/suffixarray.mjs";
 import { Histogram } from "../src/histogram.mjs";
 import { EvenBins, RangeBins, RadixBins } from "../src/bins.mjs";
@@ -1005,7 +1005,7 @@ ${this.fnDeclarations.include("computeLinearizedGridParametersSplit")}
   /* Keyed-bijection permutations: the output equals reference() (the
    * bijection's JS mirror), which is a permutation of 0..n-1; with gather,
    * each output is the input value at that index. Phases run to the end. */
-  const bijectionClasses = { FeistelPerm, SwapOrNotPerm, MitchellPerm };
+  const bijectionClasses = { FeistelPerm, KenslerPerm, SwapOrNotPerm, MitchellPerm };
   async function runBijectionTest({ cls, n, options }) {
     const primitive = new bijectionClasses[cls]({ device, adapter, n, seed: 0x5eed, ...options });
     const words = options.gather ? 2 : 1;
@@ -1459,6 +1459,16 @@ ${randomBitsWGSL(this.rng)}
     ["FeistelPerm", 4096, { rounds: 4 }] /* a power of 4: no cycle walking */,
     ["FeistelPerm", 100003, { roundFunction: "mulshift", rounds: 8 }],
     ["FeistelPerm", 5000, { gather: true }],
+    ["FeistelPerm", 1, { halves: "unbalanced" }],
+    ["FeistelPerm", 2, { halves: "unbalanced", rounds: 4 }],
+    ["FeistelPerm", 65537, { halves: "unbalanced", rounds: 8 }] /* 17 bits: 8 + 9 */,
+    ["FeistelPerm", 100003, { halves: "unbalanced", roundFunction: "mulshift", rounds: 7 }],
+    ["FeistelPerm", 5000, { halves: "unbalanced", gather: true }],
+    ["KenslerPerm", 1, {}],
+    ["KenslerPerm", 2, {}],
+    ["KenslerPerm", 65537, {}],
+    ["KenslerPerm", 1 << 16, {}] /* a power of two: no cycle walking */,
+    ["KenslerPerm", 100003, { gather: true }],
     ["SwapOrNotPerm", 2, {}],
     ["SwapOrNotPerm", 100003, {}],
     ["MitchellPerm", 7, {}] /* domain 256: mostly invalid keys */,
@@ -1553,7 +1563,7 @@ ${randomBitsWGSL(this.rng)}
       await runLarge(name, () => runPermTest({ n, options }));
     }
     await runLarge("perm  ShunPerm n=1048576 {}", () => runShunTest({ n: 1 << 20, options: {} }));
-    for (const cls of ["FeistelPerm", "SwapOrNotPerm", "MitchellPerm"]) {
+    for (const cls of ["FeistelPerm", "KenslerPerm", "SwapOrNotPerm", "MitchellPerm"]) {
       await runLarge(`perm  ${cls} n=1048577 {}`, () => runBijectionTest({ cls, n: (1 << 20) + 1, options: {} }));
     }
     for (const [input, n] of [

@@ -8,11 +8,15 @@
  *   const perm = new MitchellPerm({ device, n, seed, gather: true });
  *   await perm.execute({ inputBuffer, outputBuffer });   // n 64-bit values each
  *
- * Three bijections:
+ * Four bijections:
  *
- *   FeistelPerm     balanced Feistel network on [0, 2^(2h)), 2^(2h) >= n, with a
- *                   triple32 or multiply-shift round function (cheap; a
- *                   heuristic pseudorandom permutation)
+ *   FeistelPerm     Feistel network with a triple32 or multiply-shift round
+ *                   function (cheap; a heuristic pseudorandom permutation): on
+ *                   balanced h-bit halves, domain 2^(2h) >= n (up to 4n), or on
+ *                   unbalanced halves, domain the next power of two (under 2n)
+ *   KenslerPerm     Kensler's permute() (Pixar, "Correlated Multi-Jittered
+ *                   Sampling", 2013): one invertible hash on the next power of
+ *                   two, domain under 2n
  *   SwapOrNotPerm   Hoang, Morris and Rogaway's swap-or-not cipher (CRYPTO
  *                   2012), directly on [0, n): no padding
  *   MitchellPerm    Mitchell, Stokes, Frank and Holmes, "Bandwidth-Optimal
@@ -42,13 +46,36 @@
  * Origin: written for the random-permutations paper (Owens et al.), where the
  * round keys are derived from the seed exactly as here.
  */
-import { BasePrimitive, Kernel, AllocateBuffer, ExecutePrimitive, UniformStruct } from "./primitive.mjs";
+import {
+  BasePrimitive,
+  Kernel,
+  AllocateBuffer,
+  ExecutePrimitive,
+  UniformStruct,
+} from "./primitive.mjs";
 import { DLDFScan } from "./scandldf.mjs";
 import { BinOpAdd } from "./binop.mjs";
-import { randomBitsWGSL, MULHI_WGSL, pmT32JS, pmRandJS, pmBoundedJS, mulhiJS } from "./random.mjs";
+import {
+  randomBitsWGSL,
+  MULHI_WGSL,
+  pmT32JS,
+  pmRandJS,
+  pmBoundedJS,
+  mulhiJS,
+} from "./random.mjs";
 
 const WORKGROUP_SIZE = 256;
-const VALUE_WORDS = { u32: 1, i32: 1, f32: 1, vec2u: 2, vec2i: 2, vec2f: 2, vec4u: 4, vec4i: 4, vec4f: 4 };
+const VALUE_WORDS = {
+  u32: 1,
+  i32: 1,
+  f32: 1,
+  vec2u: 2,
+  vec2i: 2,
+  vec2f: 2,
+  vec4u: 4,
+  vec4i: 4,
+  vec4f: 4,
+};
 
 /** Base class: a subclass supplies the bijection (WGSL fn bijection(x) and a
  * bit-exact JS bijectionJS(x)), its round keys and its parameters. The
@@ -58,15 +85,21 @@ export class BijectionPerm extends BasePrimitive {
   constructor(args) {
     super(args);
     if (!(Number.isInteger(this.n) && this.n >= 1 && this.n <= 2 ** 31)) {
-      throw new Error(`${this.constructor.name}: requires an integer n in [1, 2^31]`);
+      throw new Error(
+        `${this.constructor.name}: requires an integer n in [1, 2^31]`,
+      );
     }
     this.seed = (this.seed ?? 0x2545f491) >>> 0;
     this.gather ??= false;
     this.valueType ??= "vec2u";
     if (this.gather && !(this.valueType in VALUE_WORDS)) {
-      throw new Error(`${this.constructor.name}: unknown valueType ${this.valueType}`);
+      throw new Error(
+        `${this.constructor.name}: unknown valueType ${this.valueType}`,
+      );
     }
-    this.knownBuffers = this.gather ? ["inputBuffer", "outputBuffer"] : ["outputBuffer"];
+    this.knownBuffers = this.gather
+      ? ["inputBuffer", "outputBuffer"]
+      : ["outputBuffer"];
     this.workgroupSize = WORKGROUP_SIZE;
     this.datatype = "u32";
     this.phases = ["bijection"];
@@ -113,9 +146,14 @@ export class BijectionPerm extends BasePrimitive {
 
   /** "" if the output is reference() (gathered, with gather), else the first differences */
   validate = (args = {}) => {
-    const out = args.outputBuffer?.cpuBuffer ?? args.outputBuffer ?? this.getBuffer("outputBuffer").cpuBuffer;
+    const out =
+      args.outputBuffer?.cpuBuffer ??
+      args.outputBuffer ??
+      this.getBuffer("outputBuffer").cpuBuffer;
     const inp = this.gather
-      ? (args.inputBuffer?.cpuBuffer ?? args.inputBuffer ?? this.getBuffer("inputBuffer").cpuBuffer)
+      ? (args.inputBuffer?.cpuBuffer ??
+        args.inputBuffer ??
+        this.getBuffer("inputBuffer").cpuBuffer)
       : null;
     const ref = this.reference();
     const w = this.elementWords;
@@ -124,7 +162,9 @@ export class BijectionPerm extends BasePrimitive {
       for (let j = 0; j < w; j++) {
         const expected = this.gather ? inp[ref[i] * w + j] : ref[i];
         if (out[i * w + j] !== expected) {
-          problems.push(`position ${i}${w > 1 ? ` word ${j}` : ""}: expected ${expected}, got ${out[i * w + j]}`);
+          problems.push(
+            `position ${i}${w > 1 ? ` word ${j}` : ""}: expected ${expected}, got ${out[i * w + j]}`,
+          );
           break;
         }
       }
@@ -144,7 +184,9 @@ export class BijectionPerm extends BasePrimitive {
     const T = this.elementType;
     return [
       { name: "outputBuffer", access: "read_write", type: `array<${T}>` },
-      ...(this.gather ? [{ name: "inputBuffer", access: "read", type: `array<${T}>` }] : []),
+      ...(this.gather
+        ? [{ name: "inputBuffer", access: "read", type: `array<${T}>` }]
+        : []),
     ];
   }
   /** output = f(x), or the gathered input value */
@@ -170,9 +212,12 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
 
   /** actions every mode starts with */
   setupActions() {
-    const outputLength = this.getBuffer("outputBuffer")?.size / (4 * this.elementWords);
+    const outputLength =
+      this.getBuffer("outputBuffer")?.size / (4 * this.elementWords);
     if (!(outputLength >= this.n)) {
-      throw new Error(`${this.constructor.name}: outputBuffer must hold n = ${this.n} ${this.elementType}s`);
+      throw new Error(
+        `${this.constructor.name}: outputBuffer must hold n = ${this.n} ${this.elementType}s`,
+      );
     }
     const { params, values } = this.parameters;
     const keys = this.roundKeys;
@@ -197,7 +242,9 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
         label: `${this.constructor.name} bijection`,
         buffers: [...this.ioBuffers, ...this.commonBuffers],
         getDispatchGeometry: () =>
-          this.getSimpleDispatchGeometry({ workgroupCount: Math.ceil(this.n / WORKGROUP_SIZE) }),
+          this.getSimpleDispatchGeometry({
+            workgroupCount: Math.ceil(this.n / WORKGROUP_SIZE),
+          }),
         enable: step++ < (this.phaseLimit ?? Infinity),
       }),
     ];
@@ -217,13 +264,23 @@ const FEISTEL_ROUND_FUNCTIONS = {
   },
   mulshift: {
     wgsl: "((right ^ roundKeys[r]) * 0x9e3779b1u) >> (32u - bp.halfBits)",
-    js: (right, key, h) => Math.imul((right ^ key) >>> 0, 0x9e3779b1) >>> (32 - h),
+    js: (right, key, h) =>
+      Math.imul((right ^ key) >>> 0, 0x9e3779b1) >>> (32 - h),
   },
 };
 
 /**
- * FeistelPerm: a balanced Feistel network on h-bit halves, h = ceil(ceil(log2 n) / 2),
- * cycle-walked to [0, n). For n a power of 4 the domain is exactly n.
+ * FeistelPerm: a Feistel network, cycle-walked to [0, n).
+ *
+ * halves: "balanced" (default) works on h-bit halves, h = ceil(ceil(log2 n) / 2),
+ * so the domain is 2^(2h): exactly n for n a power of 4, but up to 4n (n just
+ * above an odd power of two), and cycle walking then averages up to 4
+ * evaluations per element. "unbalanced" splits b = bit width of n - 1 (at
+ * least 2) into a left half of floor(b/2) bits and a right half of ceil(b/2)
+ * bits (as Mitchell et al. do), so the domain is under 2n. Its rounds
+ * alternate, updating one half from the other: even rounds L ^= F(R), odd
+ * rounds R ^= F(L), each F cut to the width of the half it updates. (A
+ * balanced round also updates one half, so a round costs the same in both.)
  *
  * Round functions (right half and a 32-bit round key to h bits):
  *   "triple32" (default)  low h bits of triple32(right ^ key): 3 multiplies, 4 xorshifts
@@ -238,26 +295,75 @@ export class FeistelPerm extends BijectionPerm {
     this.rounds ??= 24;
     this.roundFunction ??= "triple32";
     if (!(this.roundFunction in FEISTEL_ROUND_FUNCTIONS)) {
-      throw new Error(`FeistelPerm: unknown round function ${this.roundFunction}`);
+      throw new Error(
+        `FeistelPerm: unknown round function ${this.roundFunction}`,
+      );
     }
+    this.halves ??= "balanced";
+    if (!["balanced", "unbalanced"].includes(this.halves))
+      throw new Error(`FeistelPerm: unknown halves ${this.halves}`);
     this.halfBits = Math.max(1, Math.ceil(Math.ceil(Math.log2(this.n)) / 2));
-    this.domainBits = 2 * this.halfBits;
-    this.params = new UniformStruct("FeistelParams", { n: "u32", halfBits: "u32", rounds: "u32" });
+    const b = Math.max(2, bitWidth(this.n - 1));
+    this.lBits = Math.floor(b / 2);
+    this.rBits = Math.ceil(b / 2);
+    this.domainBits = this.halves === "balanced" ? 2 * this.halfBits : b;
+    this.params = new UniformStruct("FeistelParams", {
+      n: "u32",
+      halfBits: "u32",
+      rounds: "u32",
+      lBits: "u32",
+      rBits: "u32",
+    });
     this.config = {
       roundFunction: this.roundFunction,
       rounds: this.rounds,
+      halves: this.halves,
       gather: this.gather,
       domainBits: this.domainBits,
     };
-    if (!("label" in args)) this.label += this.makeParamString(["roundFunction", "rounds", "gather"]);
+    if (!("label" in args))
+      this.label += this.makeParamString([
+        "roundFunction",
+        "rounds",
+        "halves",
+        "gather",
+      ]);
   }
   get roundKeys() {
-    return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x6a09e667)));
+    return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) =>
+      pmRandJS(this.seed, r, 0x6a09e667),
+    ));
   }
   get parameters() {
-    return { params: this.params, values: { n: this.n, halfBits: this.halfBits, rounds: this.rounds } };
+    const { n, halfBits, rounds, lBits, rBits } = this;
+    return {
+      params: this.params,
+      values: { n, halfBits, rounds, lBits, rBits },
+    };
   }
   bijectionWGSL() {
+    if (this.halves === "unbalanced") {
+      const F = (src, bits) =>
+        this.roundFunction === "triple32"
+          ? `pm_t32(${src} ^ roundKeys[r])`
+          : `(((${src} ^ roundKeys[r]) * 0x9e3779b1u) >> (32u - ${bits}))`;
+      return /* wgsl */ `
+${randomBitsWGSL(null)}
+fn bijection(x: u32) -> u32 {
+  let rMask = (1u << bp.rBits) - 1u;
+  let lMask = (1u << bp.lBits) - 1u;
+  var L = x >> bp.rBits;
+  var R = x & rMask;
+  for (var r = 0u; r < bp.rounds; r++) {
+    if ((r & 1u) == 0u) {
+      L ^= ${F("R", "bp.lBits")} & lMask;
+    } else {
+      R ^= ${F("L", "bp.rBits")} & rMask;
+    }
+  }
+  return (L << bp.rBits) | R;
+}`;
+    }
     return /* wgsl */ `
 ${randomBitsWGSL(null)}
 fn bijection(x: u32) -> u32 {
@@ -274,9 +380,22 @@ fn bijection(x: u32) -> u32 {
 }`;
   }
   bijectionJS(x) {
+    const F = FEISTEL_ROUND_FUNCTIONS[this.roundFunction].js;
+    if (this.halves === "unbalanced") {
+      const { lBits, rBits } = this;
+      const lMask = (2 ** lBits - 1) >>> 0,
+        rMask = (2 ** rBits - 1) >>> 0;
+      let L = x >>> rBits,
+        R = (x & rMask) >>> 0;
+      const keys = this.roundKeys;
+      for (let r = 0; r < keys.length; r++) {
+        if (r % 2 === 0) L = (L ^ (F(R, keys[r], lBits, lMask) & lMask)) >>> 0;
+        else R = (R ^ (F(L, keys[r], rBits, rMask) & rMask)) >>> 0;
+      }
+      return ((L << rBits) | R) >>> 0;
+    }
     const h = this.halfBits,
-      mask = (2 ** h - 1) >>> 0,
-      F = FEISTEL_ROUND_FUNCTIONS[this.roundFunction].js;
+      mask = (2 ** h - 1) >>> 0;
     let left = x >>> h,
       right = (x & mask) >>> 0;
     for (const key of this.roundKeys) {
@@ -285,6 +404,92 @@ fn bijection(x: u32) -> u32 {
       left = t;
     }
     return ((left << h) | right) >>> 0;
+  }
+}
+
+/* ================================================================ Kensler */
+
+/**
+ * KenslerPerm: Andrew Kensler's permute() ("Correlated Multi-Jittered
+ * Sampling", Pixar Technical Memo 13-01, 2013), in the form of camel-cdr's
+ * kensler.c (github.com/camel-cdr/cauldron, tools/random/permute): an
+ * invertible hash of the low b bits, b = bit width of n - 1, keyed by the
+ * 32-bit seed, cycle-walked to [0, n). The domain is under 2n.
+ *
+ * Each step is invertible on the low b bits: XOR with seed bits, multiply by
+ * an odd constant, and x ^= (x & mask) >> s, so the low b bits of the result
+ * depend only on the low b bits of x. (Kensler's own version ends with
+ * (i + p) mod n after walking; this one XORs the seed inside the walk.)
+ * About 6 multiplies, against 3 per triple32 Feistel round. Its quality
+ * depends on b: camel-cdr measured its avalanche bias at the ideal level only
+ * for b from 23 to 25, worse below 2^15, and degrading past 2^27, as Kensler
+ * warned. The seed goes in roundKeys[0].
+ */
+const KENSLER_JS = (x, seed, mask) => {
+  let i = (x ^ seed) >>> 0;
+  i = Math.imul(i, 0xe170893d) >>> 0;
+  i = (i ^ (seed >>> 16)) >>> 0;
+  i = (i ^ ((i & mask) >>> 4)) >>> 0;
+  i = (i ^ (seed >>> 8)) >>> 0;
+  i = Math.imul(i, 0x0929eb3f) >>> 0;
+  i = (i ^ (seed >>> 23)) >>> 0;
+  i = (i ^ ((i & mask) >>> 1)) >>> 0;
+  i = Math.imul(i, (1 | (seed >>> 27)) >>> 0) >>> 0;
+  i = Math.imul(i, 0x6935fa69) >>> 0;
+  i = (i ^ ((i & mask) >>> 11)) >>> 0;
+  i = Math.imul(i, 0x74dcb303) >>> 0;
+  i = (i ^ ((i & mask) >>> 2)) >>> 0;
+  i = Math.imul(i, 0x9e501cc3) >>> 0;
+  i = (i ^ ((i & mask) >>> 2)) >>> 0;
+  i = Math.imul(i, 0xc860a3df) >>> 0;
+  i = (i & mask) >>> 0;
+  i = (i ^ (i >>> 5)) >>> 0;
+  return ((i ^ seed) & mask) >>> 0;
+};
+
+export class KenslerPerm extends BijectionPerm {
+  constructor(args) {
+    super(args);
+    this.domainBits = bitWidth(this.n - 1);
+    this.mask = (2 ** this.domainBits - 1) >>> 0;
+    this.params = new UniformStruct("KenslerParams", { n: "u32", mask: "u32" });
+    this.config = { gather: this.gather, domainBits: this.domainBits };
+    if (!("label" in args)) this.label += this.makeParamString(["gather"]);
+  }
+  get roundKeys() {
+    return (this._keys ??= Uint32Array.of(this.seed));
+  }
+  get parameters() {
+    return { params: this.params, values: { n: this.n, mask: this.mask } };
+  }
+  bijectionWGSL() {
+    return /* wgsl */ `
+fn bijection(x: u32) -> u32 {
+  let seed = roundKeys[0];
+  let mask = bp.mask;
+  var i = x ^ seed;
+  i *= 0xe170893du;
+  i ^= seed >> 16u;
+  i ^= (i & mask) >> 4u;
+  i ^= seed >> 8u;
+  i *= 0x0929eb3fu;
+  i ^= seed >> 23u;
+  i ^= (i & mask) >> 1u;
+  i *= 1u | (seed >> 27u);
+  i *= 0x6935fa69u;
+  i ^= (i & mask) >> 11u;
+  i *= 0x74dcb303u;
+  i ^= (i & mask) >> 2u;
+  i *= 0x9e501cc3u;
+  i ^= (i & mask) >> 2u;
+  i *= 0xc860a3dfu;
+  i &= mask;
+  i ^= i >> 5u;
+  return (i ^ seed) & mask;
+}`;
+  }
+  bijectionJS(x) {
+    return KENSLER_JS(x, this.seed, this.mask);
   }
 }
 
@@ -305,9 +510,13 @@ export class SwapOrNotPerm extends BijectionPerm {
   constructor(args) {
     super(args);
     this.rounds ??= 6 * Math.ceil(Math.log2(this.n));
-    this.params = new UniformStruct("SwapOrNotParams", { n: "u32", rounds: "u32" });
+    this.params = new UniformStruct("SwapOrNotParams", {
+      n: "u32",
+      rounds: "u32",
+    });
     this.config = { rounds: this.rounds, gather: this.gather };
-    if (!("label" in args)) this.label += this.makeParamString(["rounds", "gather"]);
+    if (!("label" in args))
+      this.label += this.makeParamString(["rounds", "gather"]);
   }
   /** (K_r, k_r) interleaved */
   get roundKeys() {
@@ -343,7 +552,8 @@ fn bijection(x0: u32) -> u32 {
     for (let r = 0; r < this.rounds; r++) {
       const K = keys[2 * r];
       const partner = K >= x ? K - x : K + (n - x);
-      if (pmT32JS((Math.max(x, partner) ^ keys[2 * r + 1]) >>> 0) & 1) x = partner;
+      if (pmT32JS((Math.max(x, partner) ^ keys[2 * r + 1]) >>> 0) & 1)
+        x = partner;
     }
     return x;
   }
@@ -386,7 +596,8 @@ export class MitchellPerm extends BijectionPerm {
   constructor(args) {
     super(args);
     this.mode ??= "scan";
-    if (!["scan", "walk"].includes(this.mode)) throw new Error(`MitchellPerm: unknown mode ${this.mode}`);
+    if (!["scan", "walk"].includes(this.mode))
+      throw new Error(`MitchellPerm: unknown mode ${this.mode}`);
     this.rounds ??= 24;
     const b = Math.max(8, bitWidth(this.n - 1));
     this.domainBits = b;
@@ -414,15 +625,26 @@ export class MitchellPerm extends BijectionPerm {
       ];
       this.phases = ["count valid keys", "scan", "write"];
     }
-    this.config = { mode: this.mode, gather: this.gather, rounds: this.rounds, domainBits: b };
-    if (!("label" in args)) this.label += this.makeParamString(["mode", "rounds", "gather"]);
+    this.config = {
+      mode: this.mode,
+      gather: this.gather,
+      rounds: this.rounds,
+      domainBits: b,
+    };
+    if (!("label" in args))
+      this.label += this.makeParamString(["mode", "rounds", "gather"]);
   }
   get roundKeys() {
-    return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x510e527f)));
+    return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) =>
+      pmRandJS(this.seed, r, 0x510e527f),
+    ));
   }
   get parameters() {
     const { n, rBits, lBits, rounds } = this;
-    return { params: this.params, values: { n, rBits, lBits, rounds, domain: 2 ** this.domainBits } };
+    return {
+      params: this.params,
+      values: { n, rBits, lBits, rounds, domain: 2 ** this.domainBits },
+    };
   }
   bijectionWGSL() {
     return /* wgsl */ `
@@ -511,16 +733,28 @@ ${
     let step = 0;
     const enabled = () => step++ < (this.phaseLimit ?? Infinity);
     const words = Math.ceil(this.tiles / 4) * 4;
-    const dispatch = () => this.getSimpleDispatchGeometry({ workgroupCount: this.tiles });
+    const dispatch = () =>
+      this.getSimpleDispatchGeometry({ workgroupCount: this.tiles });
     return [
       ...this.setupActions(),
-      new AllocateBuffer({ label: "counts", size: words * 4, clearBufferOnReuse: false }),
-      new AllocateBuffer({ label: "offsets", size: words * 4, clearBufferOnReuse: false }),
+      new AllocateBuffer({
+        label: "counts",
+        size: words * 4,
+        clearBufferOnReuse: false,
+      }),
+      new AllocateBuffer({
+        label: "offsets",
+        size: words * 4,
+        clearBufferOnReuse: false,
+      }),
       new Kernel({
         kernel: this.tileWGSL(false),
         entryPoint: "main",
         label: "MitchellPerm count valid keys",
-        buffers: [{ name: "counts", access: "read_write", type: "array<u32>" }, ...this.commonBuffers],
+        buffers: [
+          { name: "counts", access: "read_write", type: "array<u32>" },
+          ...this.commonBuffers,
+        ],
         getDispatchGeometry: dispatch,
         enable: enabled(),
       }),
@@ -534,7 +768,11 @@ ${
         kernel: this.tileWGSL(true),
         entryPoint: "main",
         label: "MitchellPerm write",
-        buffers: [{ name: "offsets", access: "read", type: "array<u32>" }, ...this.ioBuffers, ...this.commonBuffers],
+        buffers: [
+          { name: "offsets", access: "read", type: "array<u32>" },
+          ...this.ioBuffers,
+          ...this.commonBuffers,
+        ],
         getDispatchGeometry: dispatch,
         enable: enabled(),
       }),

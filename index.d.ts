@@ -416,9 +416,16 @@ export class BijectionPerm extends BasePrimitive {
   validate(args?: { outputBuffer?: Uint32Array; inputBuffer?: Uint32Array }): string;
 }
 
-/** Balanced Feistel network, cycle-walked to [0, n) */
+/** Feistel network (balanced halves, domain up to 4n; or unbalanced, domain under 2n), cycle-walked to [0, n) */
 export class FeistelPerm extends BijectionPerm {
-  constructor(args: BijectionPermOptions & { rounds?: number; roundFunction?: "triple32" | "mulshift" });
+  constructor(
+    args: BijectionPermOptions & { rounds?: number; roundFunction?: "triple32" | "mulshift"; halves?: "balanced" | "unbalanced" }
+  );
+}
+
+/** Kensler's permute() (Pixar 2013): an invertible hash on the next power of two, cycle-walked to [0, n) */
+export class KenslerPerm extends BijectionPerm {
+  constructor(args: BijectionPermOptions);
 }
 
 /** Hoang, Morris and Rogaway's swap-or-not cipher on [0, n) */

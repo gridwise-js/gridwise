@@ -52,25 +52,28 @@ await perm.roundsUsed();                // rounds needed; Infinity if maxRounds 
 
 The iterations run in rounds (reserve both locations of each pending swap with `atomicMax`, then commit the swaps that own both). The number of rounds is about 3 log2 n with high probability and only known on the GPU, so `ShunPerm` records `maxRounds` rounds (default `ceil(3 log2 n) + 16`) and sizes each round with an indirect dispatch: a one-invocation kernel writes the round's workgroup count from the number of iterations still pending, with no trip to the CPU, and rounds after the last dispatch no workgroups. Its kernels cannot be repeated in place, so `trials` must be 1. Options: `n`, `seed`, `rng` (Philox, as for `MultisplitPerm`), `maxRounds`.
 
-## Keyed bijections: FeistelPerm, SwapOrNotPerm, MitchellPerm
+## Keyed bijections: FeistelPerm, KenslerPerm, SwapOrNotPerm, MitchellPerm
 
 These write `perm[i] = f(i)` for a pseudorandom bijection `f` of `[0, n)` chosen by the seed. There are no atomics and no data movement besides one 4-byte write per element. With `gather: true` they write `out[i] = in[f(i)]` instead (64-bit values by default; `valueType` sets the WGSL type). The output depends only on `n` and the seed, and `reference()` computes it on the CPU.
 
 ```js
-import { FeistelPerm, SwapOrNotPerm, MitchellPerm } from "gridwise";
+import { FeistelPerm, KenslerPerm, SwapOrNotPerm, MitchellPerm } from "gridwise";
 const perm = new FeistelPerm({ device, n, seed, rounds: 8 });
 await perm.execute({ outputBuffer });                       // n u32s
 const thrust = new MitchellPerm({ device, n, seed, gather: true });
 await thrust.execute({ inputBuffer, outputBuffer });       // n vec2u values each
 ```
 
-- **`FeistelPerm`**: a balanced Feistel network on two `h`-bit halves, with a `triple32` (default) or one-multiply `mulshift` round function. Options: `rounds` (default 24) and `roundFunction`.
+- **`FeistelPerm`**: a Feistel network with a `triple32` (default) or one-multiply `mulshift` round function. Options: `rounds` (default 24), `roundFunction`, and `halves`:
+  - `"balanced"` (default): two `h`-bit halves, so the domain is 2^(2h). That is exactly `n` when `n` is a power of 4, but up to 4n just above an odd power of two, where cycle walking then averages up to 4 evaluations per element.
+  - `"unbalanced"`: the bit width b of n − 1 is split into floor(b/2) and ceil(b/2) bits, as Mitchell et al. do, so the domain is under 2n. Rounds alternate: even rounds update the left half from the right, odd rounds the right from the left, each round function cut to the width of the half it updates. A round costs the same as a balanced one, which also updates one half.
+- **`KenslerPerm`**: Andrew Kensler's `permute()` ("Correlated Multi-Jittered Sampling", Pixar Technical Memo 13-01, 2013), as in camel-cdr's [`kensler.c`](https://github.com/camel-cdr/cauldron/blob/main/tools/random/permute/README.md). It is one invertible hash of the low b bits, keyed by the 32-bit seed: XORs with seed bits, multiplies by odd constants, and `x ^= (x & mask) >> s`, about 6 multiplies in all. Its domain is the next power of two, under 2n. camel-cdr measured its avalanche bias as ideal only from 2^23 to 2^25 (and Kensler warned of degradation past 2^27).
 - **`SwapOrNotPerm`**: Hoang, Morris and Rogaway's swap-or-not cipher ("An Enciphering Scheme Based on a Card Shuffle", CRYPTO 2012). It works directly on `[0, n)`. Option: `rounds` (default `6 ceil(log2 n)`).
 - **`MitchellPerm`**: Mitchell, Stokes, Frank and Holmes ("Bandwidth-Optimal Random Shuffling for GPUs", ACM TOPC 2022), ported from NVIDIA Thrust's `thrust::shuffle`. It gives the same output as Thrust, bit for bit, for the same round keys.
   - `mode: "scan"` (default) does what Thrust does: evaluate `f` on its power-of-two domain and compact the values below `n` in index order. Thrust does this in one decoupled-lookback pass. That pass needs forward progress between workgroups, which WebGPU does not promise. So this version uses three steps: count the valid values per tile, run `DLDFScan` on the counts, then evaluate `f` again and write.
   - `mode: "walk"` uses cycle walking in one kernel instead.
 
-When `f`'s domain is larger than `n`, `FeistelPerm` and `MitchellPerm`'s walk mode restrict it to `[0, n)` by cycle walking: apply `f` until the value is below `n`. This always ends, because `i`'s cycle contains `i`.
+When `f`'s domain is larger than `n`, `FeistelPerm`, `KenslerPerm` and `MitchellPerm`'s walk mode restrict it to `[0, n)` by cycle walking: apply `f` until the value is below `n`. This always ends, because `i`'s cycle contains `i`.
 
 None of these is uniform: a keyed bijection reaches at most 2^(key bits) of the n! permutations. Their quality rests on `f` being a good pseudorandom permutation. They are the fastest way to get a permutation that looks random.
 

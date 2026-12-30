@@ -1,0 +1,78 @@
+/* Throughput of keyed-bijection permutations at powers of two and just
+ * above them, where cycle walking costs the most.
+ *
+ *   node misc/benchmark_bijections.mjs [bijections] [sizes]
+ *   node misc/benchmark_bijections.mjs feistel4,feistel4u,kensler,mitchell 22,22+1,24,24+1,26,26+1
+ *
+ * Bijections are named in misc/bijection_configs.mjs (default: all but
+ * swapornot); sizes are log2 n, with +m for 2^k + m (default
+ * 22,22+1,24,24+1,26,26+1). Per run: the domain the bijection works on, as a
+ * multiple of n (cycle walking averages that many evaluations per element),
+ * the median GPU time after a 1 s warm-up, and elements per second. Each
+ * output is checked against the JS mirror at 4,096 positions (the first,
+ * the last and random ones). */
+import { createNodeDevice } from "./node_device.mjs";
+import { pickBijections, parseSizes, sizeName } from "./bijection_configs.mjs";
+
+const positional = process.argv.slice(2).filter((a) => !a.startsWith("--"));
+const chosen = pickBijections(
+  positional[0] ??
+    "feistel4,feistel8,feistel24,feistel4u,feistel8u,feistel24u,kensler,mitchell,mitchellscan",
+);
+const sizes = parseSizes(positional[1] ?? "22,22+1,24,24+1,26,26+1");
+
+const { adapter, device } = await createNodeDevice();
+console.log(
+  `adapter: ${adapter.info.vendor} ${adapter.info.architecture} ${adapter.info.description ?? ""}`,
+);
+if (!device.features.has("timestamp-query"))
+  throw new Error("needs GPU timestamps");
+
+const header = `${"".padEnd(14)}${sizes.map((n) => sizeName(n).padStart(16)).join("")}`;
+console.log("G elements/s (domain / n in brackets)");
+console.log(header);
+for (const [name, make] of chosen) {
+  let line = name.padEnd(14);
+  for (const n of sizes) {
+    const outputBuffer = device.createBuffer({
+      size: n * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    const perm = make({ device, adapter, n, seed: 0x5eed });
+    const { ns } = await perm.benchmark({ outputBuffer, warmMs: 1000 });
+    /* check sampled positions against the JS mirror */
+    const readback = device.createBuffer({
+      size: n * 4,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(outputBuffer, 0, readback, 0, n * 4);
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const out = new Uint32Array(readback.getMappedRange());
+    let wrong = "";
+    if (name !== "mitchellscan") {
+      /* (scan mode's order is the compaction's: checked by the regression tests) */
+      let s = 12345;
+      for (let t = 0; t < 4096 && !wrong; t++) {
+        const i =
+          t === 0
+            ? 0
+            : t === 1
+              ? n - 1
+              : (s = (Math.imul(s, 1103515245) + 12345) >>> 0) % n;
+        if (out[i] !== perm.walkJS(i)) wrong = ` WRONG at ${i}`;
+      }
+    }
+    readback.unmap();
+    readback.destroy();
+    outputBuffer.destroy();
+    const domain = 2 ** perm.domainBits / n;
+    perm.destroy();
+    line += `${(n / ns).toFixed(2)} [${domain.toFixed(2)}]${wrong}`.padStart(
+      16,
+    );
+  }
+  console.log(line);
+}
+process.exit(0);
