@@ -24,11 +24,12 @@
  *                   Thrust's thrust::shuffle implements it, bit for bit
  *
  * A bijection on a domain larger than n is restricted to [0, n) in one of
- * two ways (option mode):
+ * two ways (option mode; "auto", the default except for MitchellPerm, walks
+ * when the domain is exactly n and scans otherwise, the faster of the two in
+ * each case on an M5 Pro, by about 2x and 1.5x):
  *
  *   "walk"   cycle walking, in one kernel: apply f until the value is below n
- *            (i's cycle contains i, so this ends). The default, except for
- *            MitchellPerm. Each invocation walks a different distance, and a
+ *            (i's cycle contains i, so this ends). Each invocation walks a different distance, and a
  *            subgroup waits for its longest walk, so just above a power of two
  *            this costs several times the domain's ratio to n.
  *   "scan"   what Thrust does: evaluate f on the whole domain once per index,
@@ -94,15 +95,22 @@ export class BijectionPerm extends BasePrimitive {
       throw new Error(`${this.constructor.name}: unknown valueType ${this.valueType}`);
     }
     this.mode ??= this.defaultMode;
-    if (!["walk", "scan"].includes(this.mode)) throw new Error(`${this.constructor.name}: unknown mode ${this.mode}`);
+    if (!["auto", "walk", "scan"].includes(this.mode)) throw new Error(`${this.constructor.name}: unknown mode ${this.mode}`);
     this.knownBuffers = this.gather ? ["inputBuffer", "outputBuffer"] : ["outputBuffer"];
     this.workgroupSize = WORKGROUP_SIZE;
     this.datatype = "u32";
     this.binop = new BinOpAdd({ datatype: "u32" }); /* scan mode's tile scans */
-    this.phases = this.mode === "scan" ? ["count valid keys", "scan", "write"] : ["bijection"];
   }
   get defaultMode() {
-    return "walk";
+    return "auto";
+  }
+  /** the mode that runs: "auto" walks when the domain is n (one evaluation
+   * per element, no walking) and scans otherwise */
+  get resolvedMode() {
+    return this.mode === "auto" ? (this.domain === this.n ? "walk" : "scan") : this.mode;
+  }
+  get phases() {
+    return this.resolvedMode === "scan" ? ["count valid keys", "scan", "write"] : ["bijection"];
   }
   /** the bijection's domain: 2^domainBits (n when a subclass sets none) */
   get domain() {
@@ -150,7 +158,7 @@ export class BijectionPerm extends BasePrimitive {
   /** the indices execute() writes (with gather, the input positions it
    * reads): cycle walking, or (scan) f's values below n in index order */
   reference() {
-    if (this.mode === "walk") return Uint32Array.from({ length: this.n }, (_, i) => this.walkJS(i));
+    if (this.resolvedMode === "walk") return Uint32Array.from({ length: this.n }, (_, i) => this.walkJS(i));
     const out = new Uint32Array(this.n);
     for (let i = 0, pos = 0; pos < this.n; i++) {
       const k = this.bijectionJS(i);
@@ -324,7 +332,7 @@ ${
   }
 
   compute() {
-    if (this.mode === "scan") return this.scanCompute();
+    if (this.resolvedMode === "scan") return this.scanCompute();
     let step = 0;
     return [
       ...this.setupActions(),
@@ -343,7 +351,7 @@ ${
   }
 
   get bytesTransferred() {
-    return this.n * 4 * this.elementWords * (this.gather ? 2 : 1) + (this.mode === "scan" ? this.tiles * 4 * 3 : 0);
+    return this.n * 4 * this.elementWords * (this.gather ? 2 : 1) + (this.resolvedMode === "scan" ? this.tiles * 4 * 3 : 0);
   }
 }
 

@@ -48,7 +48,7 @@ for (const [name, make] of chosen) {
     await readback.mapAsync(GPUMapMode.READ);
     const out = new Uint32Array(readback.getMappedRange());
     let wrong = "";
-    if (perm.mode === "walk") {
+    if (perm.resolvedMode === "walk") {
       /* (scan mode's order is the compaction's: checked by the regression tests) */
       let s = 12345;
       for (let t = 0; t < 4096 && !wrong; t++) {

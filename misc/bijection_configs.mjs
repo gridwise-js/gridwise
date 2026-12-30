@@ -8,6 +8,9 @@
  *   feistel4us, feistel8us, feistel24us   the same, compacted by a scan
  *                                      instead of cycle walking (mode "scan")
  *   kensler, kenslerscan               Kensler's permute() (domain under 2n)
+ *   feistel8ua                         unbalanced 8 rounds, mode "auto" (the
+ *                                      library default): walk at 2^k, else scan
+ * Every other entry names its mode (walk unless it says scan).
  *   mitchell                           Thrust's bijection, 24 rounds, cycle-walked
  *   mitchellscan                       the same, Thrust's scan compaction
  *   swapornot                          swap-or-not, 6 lg n rounds (domain n)
@@ -15,20 +18,21 @@
 import { FeistelPerm, KenslerPerm, MitchellPerm, SwapOrNotPerm } from "../src/bijectionperm.mjs";
 
 export const bijections = {
-  feistel4: (o) => new FeistelPerm({ ...o, rounds: 4 }),
-  feistel8: (o) => new FeistelPerm({ ...o, rounds: 8 }),
-  feistel24: (o) => new FeistelPerm({ ...o, rounds: 24 }),
-  feistel4u: (o) => new FeistelPerm({ ...o, rounds: 4, halves: "unbalanced" }),
-  feistel8u: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "unbalanced" }),
-  feistel24u: (o) => new FeistelPerm({ ...o, rounds: 24, halves: "unbalanced" }),
+  feistel4: (o) => new FeistelPerm({ ...o, rounds: 4, mode: "walk" }),
+  feistel8: (o) => new FeistelPerm({ ...o, rounds: 8, mode: "walk" }),
+  feistel24: (o) => new FeistelPerm({ ...o, rounds: 24, mode: "walk" }),
+  feistel4u: (o) => new FeistelPerm({ ...o, rounds: 4, halves: "unbalanced", mode: "walk" }),
+  feistel8u: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "unbalanced", mode: "walk" }),
+  feistel24u: (o) => new FeistelPerm({ ...o, rounds: 24, halves: "unbalanced", mode: "walk" }),
   feistel4us: (o) => new FeistelPerm({ ...o, rounds: 4, halves: "unbalanced", mode: "scan" }),
   feistel8us: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "unbalanced", mode: "scan" }),
   feistel24us: (o) => new FeistelPerm({ ...o, rounds: 24, halves: "unbalanced", mode: "scan" }),
-  kensler: (o) => new KenslerPerm(o),
+  feistel8ua: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "unbalanced" }),
+  kensler: (o) => new KenslerPerm({ ...o, mode: "walk" }),
   kenslerscan: (o) => new KenslerPerm({ ...o, mode: "scan" }),
   mitchell: (o) => new MitchellPerm({ ...o, mode: "walk" }),
   mitchellscan: (o) => new MitchellPerm({ ...o, mode: "scan" }),
-  swapornot: (o) => new SwapOrNotPerm(o),
+  swapornot: (o) => new SwapOrNotPerm({ ...o, mode: "walk" }),
 };
 
 /** a device for the JS mirrors only */
