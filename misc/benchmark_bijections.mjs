@@ -16,7 +16,8 @@ import { pickBijections, parseSizes, sizeName } from "./bijection_configs.mjs";
 
 const positional = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const chosen = pickBijections(
-  positional[0] ?? "feistel4,feistel8,feistel24,feistel4u,feistel8u,feistel24u,kensler,mitchell,mitchellscan",
+  positional[0] ??
+    "feistel4,feistel8,feistel4u,feistel8u,feistel24u,feistel4us,feistel8us,feistel24us,kensler,kenslerscan,mitchell,mitchellscan",
 );
 const sizes = parseSizes(positional[1] ?? "22,22+1,24,24+1,26,26+1");
 
@@ -47,7 +48,7 @@ for (const [name, make] of chosen) {
     await readback.mapAsync(GPUMapMode.READ);
     const out = new Uint32Array(readback.getMappedRange());
     let wrong = "";
-    if (name !== "mitchellscan") {
+    if (perm.mode === "walk") {
       /* (scan mode's order is the compaction's: checked by the regression tests) */
       let s = 12345;
       for (let t = 0; t < 4096 && !wrong; t++) {

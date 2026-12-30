@@ -23,25 +23,35 @@
  *                   Random Shuffling for GPUs" (ACM TOPC 2022), as NVIDIA
  *                   Thrust's thrust::shuffle implements it, bit for bit
  *
- * A bijection on a domain larger than n is restricted to [0, n) by cycle
- * walking (apply f until the value is below n; i's cycle contains i, so this
- * ends), in one kernel. MitchellPerm's default "scan" mode instead does what
- * Thrust does: evaluate f on the whole domain, keep the values below n, and
- * compact them in index order with a scan (count, DLDFScan, write).
+ * A bijection on a domain larger than n is restricted to [0, n) in one of
+ * two ways (option mode):
+ *
+ *   "walk"   cycle walking, in one kernel: apply f until the value is below n
+ *            (i's cycle contains i, so this ends). The default, except for
+ *            MitchellPerm. Each invocation walks a different distance, and a
+ *            subgroup waits for its longest walk, so just above a power of two
+ *            this costs several times the domain's ratio to n.
+ *   "scan"   what Thrust does: evaluate f on the whole domain once per index,
+ *            keep the values below n, and compact them in index order (count
+ *            per 4,096-index tile, DLDFScan of the counts, write, evaluating f
+ *            again). Every invocation does the same work; f is evaluated twice
+ *            per domain index. The output is a different permutation from
+ *            walk's (both are f restricted to [0, n), in different orders).
  *
  * Fairness: a keyed bijection reaches at most 2^(key bits) of the n!
  * permutations, so none of these is uniform; their quality rests on f being
  * a good pseudorandom permutation. Being atomic-free, the output does not
  * depend on the hardware: reference() computes it on the CPU.
  *
- * Common options: n (required, 1..2^31), seed (default 0x2545f491), gather
+ * Common options: n (required, 1..2^31), mode, seed (default 0x2545f491), gather
  * (default false: write the permutation; true: out[i] = inputBuffer[f(i)]),
  * valueType (gathered values' WGSL type, default "vec2u"), phaseLimit (run
  * only the first phaseLimit of `phases`).
  *
  * Buffers: outputBuffer (n u32s, or n values with gather), inputBuffer
- * (gather only). Internal: round keys, parameters (and MitchellPerm's tile
- * counts and offsets).
+ * (gather only). Internal: round keys, parameters (and, in scan mode, the
+ * tile counts and offsets; `scans` holds the nested scan primitive, which a
+ * caller may substitute).
  *
  * Origin: written for the random-permutations paper (Owens et al.), where the
  * round keys are derived from the seed exactly as here.
@@ -52,6 +62,9 @@ import { BinOpAdd } from "./binop.mjs";
 import { randomBitsWGSL, MULHI_WGSL, pmT32JS, pmRandJS, pmBoundedJS, mulhiJS } from "./random.mjs";
 
 const WORKGROUP_SIZE = 256;
+const SCAN_PER_THREAD = 16; /* scan mode: indices per invocation */
+const SCAN_TILE = WORKGROUP_SIZE * SCAN_PER_THREAD;
+const bitWidth = (x) => (x === 0 ? 0 : 32 - Math.clz32(x));
 const VALUE_WORDS = {
   u32: 1,
   i32: 1,
@@ -80,10 +93,24 @@ export class BijectionPerm extends BasePrimitive {
     if (this.gather && !(this.valueType in VALUE_WORDS)) {
       throw new Error(`${this.constructor.name}: unknown valueType ${this.valueType}`);
     }
+    this.mode ??= this.defaultMode;
+    if (!["walk", "scan"].includes(this.mode)) throw new Error(`${this.constructor.name}: unknown mode ${this.mode}`);
     this.knownBuffers = this.gather ? ["inputBuffer", "outputBuffer"] : ["outputBuffer"];
     this.workgroupSize = WORKGROUP_SIZE;
     this.datatype = "u32";
-    this.phases = ["bijection"];
+    this.binop = new BinOpAdd({ datatype: "u32" }); /* scan mode's tile scans */
+    this.phases = this.mode === "scan" ? ["count valid keys", "scan", "write"] : ["bijection"];
+  }
+  get defaultMode() {
+    return "walk";
+  }
+  /** the bijection's domain: 2^domainBits (n when a subclass sets none) */
+  get domain() {
+    return this.domainBits === undefined ? this.n : 2 ** this.domainBits;
+  }
+  /** scan mode's tiles */
+  get tiles() {
+    return Math.ceil(this.domain / SCAN_TILE);
   }
 
   /** WGSL type of an output element */
@@ -120,9 +147,16 @@ export class BijectionPerm extends BasePrimitive {
     return x;
   }
 
-  /** the indices execute() writes (with gather, the input positions it reads) */
+  /** the indices execute() writes (with gather, the input positions it
+   * reads): cycle walking, or (scan) f's values below n in index order */
   reference() {
-    return Uint32Array.from({ length: this.n }, (_, i) => this.walkJS(i));
+    if (this.mode === "walk") return Uint32Array.from({ length: this.n }, (_, i) => this.walkJS(i));
+    const out = new Uint32Array(this.n);
+    for (let i = 0, pos = 0; pos < this.n; i++) {
+      const k = this.bijectionJS(i);
+      if (k < this.n) out[pos++] = k;
+    }
+    return out;
   }
 
   /** "" if the output is reference() (gathered, with gather), else the first differences */
@@ -201,7 +235,96 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
     ];
   }
 
+  /** scan mode: count the valid values in each tile, or (write) recompute
+   * them and write each at its offset */
+  tileWGSL = (write) => () => /* wgsl */ `
+${this.fnDeclarations.include("wgScan", "computeLinearizedGridParametersSplit")}
+${this.bijectionWGSL()}
+
+@compute @workgroup_size(${WORKGROUP_SIZE})
+fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform) {
+  ${this.fnDeclarations.computeLinearizedGridParametersSplit()}
+  let tile = wgid;
+  if (tile * ${SCAN_TILE}u >= sp.domain) { return; }  /* past the last tile (a split dispatch) */
+  let base = tile * ${SCAN_TILE}u + builtinsNonuniform.lidx * ${SCAN_PER_THREAD}u;
+  var keys: array<u32, ${SCAN_PER_THREAD}>;
+  var c = 0u;
+  for (var k = 0u; k < ${SCAN_PER_THREAD}u; k++) {
+    let i = base + k;
+    keys[k] = 0xffffffffu;
+    if (i < sp.domain) {
+      let key = bijection(i);
+      if (key < bp.n) { keys[k] = key; c += 1u; }
+    }
+  }
+  var total: u32;
+  let prefix = wgExclusiveScan(c, &total, builtinsUniform, builtinsNonuniform);
+${
+  write
+    ? /* wgsl */ `  var pos = offsets[tile] + prefix;
+  for (var k = 0u; k < ${SCAN_PER_THREAD}u; k++) {
+    if (keys[k] != 0xffffffffu) { outputBuffer[pos] = ${this.emit("keys[k]")}; pos += 1u; }
+  }`
+    : /* wgsl */ `  if (builtinsNonuniform.lidx == 0u) { counts[tile] = total; }`
+}
+}`;
+
+  scanCompute() {
+    let step = 0;
+    const enabled = () => step++ < (this.phaseLimit ?? Infinity);
+    const tiles = this.tiles;
+    const words = Math.ceil(tiles / 4) * 4;
+    const dispatch = () => this.getSimpleDispatchGeometry({ workgroupCount: tiles });
+    this.scanParams ??= new UniformStruct("ScanParams", { domain: "u32" });
+    this.scans ??= [
+      new DLDFScan({
+        device: this.device,
+        adapter: this.adapter,
+        datatype: "u32",
+        type: "exclusive",
+        binop: new BinOpAdd({ datatype: "u32" }),
+        ...(this.disableSubgroups && { disableSubgroups: true }),
+      }),
+    ];
+    const name = this.constructor.name;
+    const sp = { name: "sp", buffer: "scanParams", uniform: this.scanParams };
+    return [
+      ...this.setupActions(),
+      this.scanParams.allocate("scanParams", { domain: this.domain }),
+      new AllocateBuffer({ label: "counts", size: words * 4, clearBufferOnReuse: false }),
+      new AllocateBuffer({ label: "offsets", size: words * 4, clearBufferOnReuse: false }),
+      new Kernel({
+        kernel: this.tileWGSL(false),
+        entryPoint: "main",
+        label: `${name} count valid keys`,
+        buffers: [{ name: "counts", access: "read_write", type: "array<u32>" }, ...this.commonBuffers, sp],
+        getDispatchGeometry: dispatch,
+        enable: enabled(),
+      }),
+      new ExecutePrimitive({
+        primitive: this.scans[0],
+        buffers: { inputBuffer: "counts", outputBuffer: "offsets" },
+        label: `${name} scan`,
+        enable: enabled(),
+      }),
+      new Kernel({
+        kernel: this.tileWGSL(true),
+        entryPoint: "main",
+        label: `${name} write`,
+        buffers: [
+          { name: "offsets", access: "read", type: "array<u32>" },
+          ...this.ioBuffers,
+          ...this.commonBuffers,
+          sp,
+        ],
+        getDispatchGeometry: dispatch,
+        enable: enabled(),
+      }),
+    ];
+  }
+
   compute() {
+    if (this.mode === "scan") return this.scanCompute();
     let step = 0;
     return [
       ...this.setupActions(),
@@ -220,7 +343,7 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
   }
 
   get bytesTransferred() {
-    return this.n * 4 * this.elementWords * (this.gather ? 2 : 1);
+    return this.n * 4 * this.elementWords * (this.gather ? 2 : 1) + (this.mode === "scan" ? this.tiles * 4 * 3 : 0);
   }
 }
 
@@ -284,10 +407,11 @@ export class FeistelPerm extends BijectionPerm {
       roundFunction: this.roundFunction,
       rounds: this.rounds,
       halves: this.halves,
+      mode: this.mode,
       gather: this.gather,
       domainBits: this.domainBits,
     };
-    if (!("label" in args)) this.label += this.makeParamString(["roundFunction", "rounds", "halves", "gather"]);
+    if (!("label" in args)) this.label += this.makeParamString(["roundFunction", "rounds", "halves", "mode", "gather"]);
   }
   get roundKeys() {
     return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x6a09e667)));
@@ -411,8 +535,8 @@ export class KenslerPerm extends BijectionPerm {
     this.domainBits = bitWidth(this.n - 1);
     this.mask = (2 ** this.domainBits - 1) >>> 0;
     this.params = new UniformStruct("KenslerParams", { n: "u32", mask: "u32" });
-    this.config = { gather: this.gather, domainBits: this.domainBits };
-    if (!("label" in args)) this.label += this.makeParamString(["gather"]);
+    this.config = { mode: this.mode, gather: this.gather, domainBits: this.domainBits };
+    if (!("label" in args)) this.label += this.makeParamString(["mode", "gather"]);
   }
   get roundKeys() {
     return (this._keys ??= Uint32Array.of(this.seed));
@@ -517,10 +641,6 @@ fn bijection(x0: u32) -> u32 {
 
 /* ================================================================ Mitchell et al. (Thrust) */
 
-const MITCHELL_PER_THREAD = 16;
-const MITCHELL_TILE = WORKGROUP_SIZE * MITCHELL_PER_THREAD;
-const bitWidth = (x) => (x === 0 ? 0 : 32 - Math.clz32(x));
-
 /**
  * MitchellPerm: thrust::shuffle (thrust/detail/random_bijection.h,
  * feistel_bijection; thrust/system/detail/generic/shuffle.inl, shuffle_copy).
@@ -533,26 +653,20 @@ const bitWidth = (x) => (x === 0 ? 0 : 32 - Math.clz32(x));
  *   R' = ((u32(product) << (r_bits - l_bits)) | (R >> l_bits)) & r_mask
  * result (L << r_bits) | R.
  *
- * Modes:
- *   "scan" (default)  Thrust's output: out[pos] = f(i) for the i in [0, 2^b)
- *                     with f(i) < n, pos counting those i in order. A count
- *                     kernel (valid values per 4096-index tile), DLDFScan of
- *                     the counts, and a write kernel that evaluates f again.
- *                     Thrust fuses this into one decoupled-lookback pass (one
- *                     evaluation per index); that needs forward progress
- *                     between workgroups, which WebGPU does not promise.
- *                     2^b < 2n, so at most half the evaluations are wasted.
- *   "walk"            one kernel, cycle walking. For n a power of two (>= 256)
- *                     the domain is n and this is exactly Thrust's output.
- * Options: mode, rounds (default 24, Thrust's). Round key r is
- * pmRandJS(seed, r, 0x510e527f). `scans` holds the nested scan primitive (a
- * caller may substitute one).
+ * Modes (see the top): "scan", the default, is Thrust's output, bit for bit.
+ * Thrust fuses it into one decoupled-lookback pass (one evaluation per
+ * index); that needs forward progress between workgroups, which WebGPU does
+ * not promise. "walk": for n a power of two (>= 256) the domain is n and this
+ * is exactly Thrust's output too.
+ * Options: rounds (default 24, Thrust's). Round key r is
+ * pmRandJS(seed, r, 0x510e527f).
  */
 export class MitchellPerm extends BijectionPerm {
+  get defaultMode() {
+    return "scan";
+  }
   constructor(args) {
     super(args);
-    this.mode ??= "scan";
-    if (!["scan", "walk"].includes(this.mode)) throw new Error(`MitchellPerm: unknown mode ${this.mode}`);
     this.rounds ??= 24;
     const b = Math.max(8, bitWidth(this.n - 1));
     this.domainBits = b;
@@ -563,23 +677,7 @@ export class MitchellPerm extends BijectionPerm {
       rBits: "u32",
       lBits: "u32",
       rounds: "u32",
-      domain: "u32",
     });
-    this.binop = new BinOpAdd({ datatype: "u32" }); /* the tile scans */
-    if (this.mode === "scan") {
-      this.tiles = Math.ceil(2 ** b / MITCHELL_TILE);
-      this.scans = [
-        new DLDFScan({
-          device: this.device,
-          adapter: this.adapter,
-          datatype: "u32",
-          type: "exclusive",
-          binop: new BinOpAdd({ datatype: "u32" }),
-          ...(this.disableSubgroups && { disableSubgroups: true }),
-        }),
-      ];
-      this.phases = ["count valid keys", "scan", "write"];
-    }
     this.config = {
       mode: this.mode,
       gather: this.gather,
@@ -595,7 +693,7 @@ export class MitchellPerm extends BijectionPerm {
     const { n, rBits, lBits, rounds } = this;
     return {
       params: this.params,
-      values: { n, rBits, lBits, rounds, domain: 2 ** this.domainBits },
+      values: { n, rBits, lBits, rounds },
     };
   }
   bijectionWGSL() {
@@ -634,96 +732,5 @@ fn bijection(x: u32) -> u32 {
       R = (rPrime & rMask) >>> 0;
     }
     return ((L << this.rBits) | R) >>> 0;
-  }
-  /** Thrust's compaction order ("scan"), or cycle walking ("walk") */
-  reference() {
-    if (this.mode === "walk") return super.reference();
-    const out = new Uint32Array(this.n);
-    for (let i = 0, pos = 0; pos < this.n; i++) {
-      const k = this.bijectionJS(i);
-      if (k < this.n) out[pos++] = k;
-    }
-    return out;
-  }
-
-  /** "scan": count the valid values in each tile, or (write) recompute them
-   * and write each at its offset */
-  tileWGSL = (write) => () => /* wgsl */ `
-${this.fnDeclarations.include("wgScan", "computeLinearizedGridParametersSplit")}
-${this.bijectionWGSL()}
-
-@compute @workgroup_size(${WORKGROUP_SIZE})
-fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform) {
-  ${this.fnDeclarations.computeLinearizedGridParametersSplit()}
-  let tile = wgid;
-  if (tile * ${MITCHELL_TILE}u >= bp.domain) { return; }  /* past the last tile (a split dispatch) */
-  let base = tile * ${MITCHELL_TILE}u + builtinsNonuniform.lidx * ${MITCHELL_PER_THREAD}u;
-  var keys: array<u32, ${MITCHELL_PER_THREAD}>;
-  var c = 0u;
-  for (var k = 0u; k < ${MITCHELL_PER_THREAD}u; k++) {
-    let i = base + k;
-    keys[k] = 0xffffffffu;
-    if (i < bp.domain) {
-      let key = bijection(i);
-      if (key < bp.n) { keys[k] = key; c += 1u; }
-    }
-  }
-  var total: u32;
-  let prefix = wgExclusiveScan(c, &total, builtinsUniform, builtinsNonuniform);
-${
-  write
-    ? /* wgsl */ `  var pos = offsets[tile] + prefix;
-  for (var k = 0u; k < ${MITCHELL_PER_THREAD}u; k++) {
-    if (keys[k] != 0xffffffffu) { outputBuffer[pos] = ${this.emit("keys[k]")}; pos += 1u; }
-  }`
-    : /* wgsl */ `  if (builtinsNonuniform.lidx == 0u) { counts[tile] = total; }`
-}
-}`;
-
-  compute() {
-    if (this.mode === "walk") return super.compute();
-    let step = 0;
-    const enabled = () => step++ < (this.phaseLimit ?? Infinity);
-    const words = Math.ceil(this.tiles / 4) * 4;
-    const dispatch = () => this.getSimpleDispatchGeometry({ workgroupCount: this.tiles });
-    return [
-      ...this.setupActions(),
-      new AllocateBuffer({
-        label: "counts",
-        size: words * 4,
-        clearBufferOnReuse: false,
-      }),
-      new AllocateBuffer({
-        label: "offsets",
-        size: words * 4,
-        clearBufferOnReuse: false,
-      }),
-      new Kernel({
-        kernel: this.tileWGSL(false),
-        entryPoint: "main",
-        label: "MitchellPerm count valid keys",
-        buffers: [{ name: "counts", access: "read_write", type: "array<u32>" }, ...this.commonBuffers],
-        getDispatchGeometry: dispatch,
-        enable: enabled(),
-      }),
-      new ExecutePrimitive({
-        primitive: this.scans[0],
-        buffers: { inputBuffer: "counts", outputBuffer: "offsets" },
-        label: "MitchellPerm scan",
-        enable: enabled(),
-      }),
-      new Kernel({
-        kernel: this.tileWGSL(true),
-        entryPoint: "main",
-        label: "MitchellPerm write",
-        buffers: [{ name: "offsets", access: "read", type: "array<u32>" }, ...this.ioBuffers, ...this.commonBuffers],
-        getDispatchGeometry: dispatch,
-        enable: enabled(),
-      }),
-    ];
-  }
-
-  get bytesTransferred() {
-    return super.bytesTransferred + (this.tiles ?? 0) * 4 * 3;
   }
 }

@@ -73,7 +73,10 @@ await thrust.execute({ inputBuffer, outputBuffer });       // n vec2u values eac
   - `mode: "scan"` (default) does what Thrust does: evaluate `f` on its power-of-two domain and compact the values below `n` in index order. Thrust does this in one decoupled-lookback pass. That pass needs forward progress between workgroups, which WebGPU does not promise. So this version uses three steps: count the valid values per tile, run `DLDFScan` on the counts, then evaluate `f` again and write.
   - `mode: "walk"` uses cycle walking in one kernel instead.
 
-When `f`'s domain is larger than `n`, `FeistelPerm`, `KenslerPerm` and `MitchellPerm`'s walk mode restrict it to `[0, n)` by cycle walking: apply `f` until the value is below `n`. This always ends, because `i`'s cycle contains `i`.
+When `f`'s domain is larger than `n`, every one of these restricts it to `[0, n)` in one of two ways, chosen by `mode`:
+
+- **`"walk"`** (the default, except for `MitchellPerm`): cycle walking, in one kernel. Apply `f` until the value is below `n`; this always ends, because `i`'s cycle contains `i`. With a domain under 2n the average walk is under 2 evaluations, but each invocation walks a different distance and a subgroup waits for its longest walk, so just above a power of two this costs several times more than at a power of two.
+- **`"scan"`**: Thrust's compaction, as described for `MitchellPerm` above, for any of the bijections. Every invocation does the same work, but `f` is evaluated twice per domain index. The output is a different permutation from walk's: the same `f` restricted to `[0, n)`, in a different order.
 
 None of these is uniform: a keyed bijection reaches at most 2^(key bits) of the n! permutations. Their quality rests on `f` being a good pseudorandom permutation. They are the fastest way to get a permutation that looks random.
 

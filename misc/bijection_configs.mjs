@@ -5,7 +5,9 @@
  *
  *   feistel4, feistel8, feistel24      balanced halves, triple32 rounds
  *   feistel4u, feistel8u, feistel24u   unbalanced halves (domain under 2n)
- *   kensler                            Kensler's permute() (domain under 2n)
+ *   feistel4us, feistel8us, feistel24us   the same, compacted by a scan
+ *                                      instead of cycle walking (mode "scan")
+ *   kensler, kenslerscan               Kensler's permute() (domain under 2n)
  *   mitchell                           Thrust's bijection, 24 rounds, cycle-walked
  *   mitchellscan                       the same, Thrust's scan compaction
  *   swapornot                          swap-or-not, 6 lg n rounds (domain n)
@@ -19,7 +21,11 @@ export const bijections = {
   feistel4u: (o) => new FeistelPerm({ ...o, rounds: 4, halves: "unbalanced" }),
   feistel8u: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "unbalanced" }),
   feistel24u: (o) => new FeistelPerm({ ...o, rounds: 24, halves: "unbalanced" }),
+  feistel4us: (o) => new FeistelPerm({ ...o, rounds: 4, halves: "unbalanced", mode: "scan" }),
+  feistel8us: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "unbalanced", mode: "scan" }),
+  feistel24us: (o) => new FeistelPerm({ ...o, rounds: 24, halves: "unbalanced", mode: "scan" }),
   kensler: (o) => new KenslerPerm(o),
+  kenslerscan: (o) => new KenslerPerm({ ...o, mode: "scan" }),
   mitchell: (o) => new MitchellPerm({ ...o, mode: "walk" }),
   mitchellscan: (o) => new MitchellPerm({ ...o, mode: "scan" }),
   swapornot: (o) => new SwapOrNotPerm(o),
