@@ -3,7 +3,7 @@
  *   node misc/benchmark_suffixarray.mjs [corpora] [log2 sizes] [--file=path]
  *   node misc/benchmark_suffixarray.mjs random256,english 20,24
  *   node misc/benchmark_suffixarray.mjs file 24 --file=enwik8
- *   node misc/benchmark_suffixarray.mjs english 24 --kpt=4 --no-speculate --no-local-scatter
+ *   node misc/benchmark_suffixarray.mjs english 24 --kpt=8 --no-speculate
  *
  * corpora: random256 (uniform bytes: almost every suffix is resolved by its
  * first 7 bytes), random4 (uniform over ACGT), english (a word salad with
@@ -30,16 +30,13 @@ import { copyBandwidth, sortRate, randomAccessCost } from "./device_rates.mjs";
 const positional = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const fileArg = process.argv.find((a) => a.startsWith("--file="))?.slice(7);
 /* --kpt=K: OneSweep's KEYS_PER_THREAD for SuffixArray's sorts; --no-speculate;
- * --local-scatter / --no-local-scatter (default: on from 2^23);
- * --local-bits=B: local scatter with 2^B blocks (default 6) */
+ * --local-scatter / --no-local-scatter (default: on from 2^23) */
 const kptArg = process.argv.find((a) => a.startsWith("--kpt="))?.slice(6);
-const localBitsArg = process.argv.find((a) => a.startsWith("--local-bits="))?.slice(13);
 const saOptions = {
   ...(kptArg && { sortOptions: { KEYS_PER_THREAD: Number(kptArg) } }),
   ...(process.argv.includes("--no-speculate") && { speculate: false }),
   ...(process.argv.includes("--local-scatter") && { localScatter: true }),
   ...(process.argv.includes("--no-local-scatter") && { localScatter: false }),
-  ...(localBitsArg && { localScatter: true, localScatterBits: Number(localBitsArg) }),
 };
 const corpora = (positional[0] ?? "random256,random4,english,allA").split(",");
 const logSizes = (positional[1] ?? "20,24").split(",").map(Number);
@@ -143,9 +140,16 @@ for (const name of corpora) {
     const outputBuffer = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const sa = new SuffixArray({ device, adapter, n, ...saOptions });
 
-    /* warm up (compiles pipelines, allocates), then the median of 3 wall times */
-    for (let i = 0; i < 2; i++) await sa.execute({ inputBuffer, outputBuffer });
-    await device.queue.onSubmittedWorkDone();
+    /* warm up: compile pipelines, allocate, and bring the GPU back to full
+     * clock after the CPU work between inputs (building and checking a 2^24
+     * input takes seconds; with two executes of warm-up, an A100 measured
+     * random bytes at 2^24 slower than a V100); at least 2 executes and 1 s.
+     * Then the median of 3 wall times. */
+    const warmEnd = performance.now() + 1000;
+    for (let i = 0; i < 2 || performance.now() < warmEnd; i++) {
+      await sa.execute({ inputBuffer, outputBuffer });
+      await device.queue.onSubmittedWorkDone();
+    }
     const walls = [];
     for (let i = 0; i < 3; i++) {
       const start = performance.now();
@@ -194,7 +198,7 @@ for (const name of corpora) {
     }
     const perRound = (wall - ms(gpuTotal)) / (sa.rounds + 2);
     console.log(
-      `\n${name} 2^${logN}: ${errors ? "WRONG" + errors : "correct"}; ${sa.rounds} doubling rounds (${sa.speculatedRounds} speculative), local scatter ${sa.localScatter ? `on (${sa.localScatterBits} bits)` : "off"}, work ${work.toFixed(2)} n` +
+      `\n${name} 2^${logN}: ${errors ? "WRONG" + errors : "correct"}; ${sa.rounds} doubling rounds (${sa.speculatedRounds} speculative), local scatter ${sa.localScatter ? "on" : "off"}, work ${work.toFixed(2)} n` +
         `\n  wall ${fmt(wall)} ms (${fmt(n / wall / 1e3, 1)} M char/s)   GPU ${fmt(ms(gpuTotal))} ms (${kernels} kernels)` +
         `   overhead ${fmt(perRound)} ms per submission` +
         `\n  model: ${fmt(modelMS)} ms at copy bandwidth (${(traffic.total / n).toFixed(0)} B/char); calibrated ${fmt(calibratedMS)} ms` +
