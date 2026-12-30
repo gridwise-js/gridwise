@@ -86,6 +86,24 @@ A new keyed bijection is a subclass of `BijectionPerm` that supplies four things
 
 `BijectionPerm` provides the buffers, the cycle-walking kernel, gather, `reference()` and `validate()`.
 
+### How random are they?
+
+`misc/bijection_quality.mjs` measures it two ways, and the two miss different flaws:
+
+- **`bias`** (CPU): for every input bit and output bit, how often flipping the input bit changes the output bit, against what random permutations show at the same sample count (1.0 is random). It sees every bit pair, but only single-bit changes.
+- **`practrand`** (GPU, after camel-cdr's [method](https://github.com/camel-cdr/cauldron/blob/main/tools/random/permute/README.md)): permute a sorted array of random bytes and feed the result to [PractRand](https://pracrand.sourceforge.net/). A random permutation gives independent random bytes, so whatever PractRand finds is structure in the bijection. The plain stream shows only the top 8 or so output bits against neighbouring inputs; `--reverse-input` (bit-reversed input order) and `--rotate=r` (rotate the output before ranking) move that window, and an ideal permutation still gives random bytes.
+
+Results to 8 GB per run (PractRand 0.94, Apple M5 Pro, December 2026):
+
+| Bijection | Bias test, 2^12 to 2^26 | PractRand |
+|---|---|---|
+| `FeistelPerm`, 4 rounds (either halves) | biased below 2^22 | fails at every size from 2^16 to 2^24 (at 2^24, at 128 MB with inputs bit-reversed) |
+| `FeistelPerm`, 8 rounds (either halves) | clean | passes 32 views at 2^20 and 2^26 (input order × output rotations 0, 8, 16, 24) |
+| `FeistelPerm`, 24 rounds; `MitchellPerm`; `SwapOrNotPerm` | clean | `MitchellPerm` passes at 2^16 to 2^26 |
+| `KenslerPerm` | biased at 2^16 to 2^22; broken from 2^26 | fails at 2^26 at 128 MB with `--reverse-input --rotate=25` (passes the plain stream) |
+
+At 2^26, flipping Kensler's input bit 25 always flips output bit 0: its right shifts total 25 bits, so at 26 bits that is the only path from the top bit to bit 0. So use at least 8 Feistel rounds, and don't use `KenslerPerm` where quality matters, however fast it is (58 to 67 G elements/s at 2^22 to 2^26 on an M5 Pro, against 13 to 14 for 8 Feistel rounds). These are empirical results, not a proof that any of these is a pseudorandom permutation.
+
 ## Pieces other primitives can use
 
 Writing this primitive added several general-purpose pieces to Gridwise:
