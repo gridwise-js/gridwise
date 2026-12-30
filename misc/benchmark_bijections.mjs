@@ -16,17 +16,13 @@ import { pickBijections, parseSizes, sizeName } from "./bijection_configs.mjs";
 
 const positional = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const chosen = pickBijections(
-  positional[0] ??
-    "feistel4,feistel8,feistel24,feistel4u,feistel8u,feistel24u,kensler,mitchell,mitchellscan",
+  positional[0] ?? "feistel4,feistel8,feistel24,feistel4u,feistel8u,feistel24u,kensler,mitchell,mitchellscan",
 );
 const sizes = parseSizes(positional[1] ?? "22,22+1,24,24+1,26,26+1");
 
 const { adapter, device } = await createNodeDevice();
-console.log(
-  `adapter: ${adapter.info.vendor} ${adapter.info.architecture} ${adapter.info.description ?? ""}`,
-);
-if (!device.features.has("timestamp-query"))
-  throw new Error("needs GPU timestamps");
+console.log(`adapter: ${adapter.info.vendor} ${adapter.info.architecture} ${adapter.info.description ?? ""}`);
+if (!device.features.has("timestamp-query")) throw new Error("needs GPU timestamps");
 
 const header = `${"".padEnd(14)}${sizes.map((n) => sizeName(n).padStart(16)).join("")}`;
 console.log("G elements/s (domain / n in brackets)");
@@ -55,12 +51,7 @@ for (const [name, make] of chosen) {
       /* (scan mode's order is the compaction's: checked by the regression tests) */
       let s = 12345;
       for (let t = 0; t < 4096 && !wrong; t++) {
-        const i =
-          t === 0
-            ? 0
-            : t === 1
-              ? n - 1
-              : (s = (Math.imul(s, 1103515245) + 12345) >>> 0) % n;
+        const i = t === 0 ? 0 : t === 1 ? n - 1 : (s = (Math.imul(s, 1103515245) + 12345) >>> 0) % n;
         if (out[i] !== perm.walkJS(i)) wrong = ` WRONG at ${i}`;
       }
     }
@@ -69,9 +60,7 @@ for (const [name, make] of chosen) {
     outputBuffer.destroy();
     const domain = 2 ** perm.domainBits / n;
     perm.destroy();
-    line += `${(n / ns).toFixed(2)} [${domain.toFixed(2)}]${wrong}`.padStart(
-      16,
-    );
+    line += `${(n / ns).toFixed(2)} [${domain.toFixed(2)}]${wrong}`.padStart(16);
   }
   console.log(line);
 }

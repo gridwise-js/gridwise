@@ -46,23 +46,10 @@
  * Origin: written for the random-permutations paper (Owens et al.), where the
  * round keys are derived from the seed exactly as here.
  */
-import {
-  BasePrimitive,
-  Kernel,
-  AllocateBuffer,
-  ExecutePrimitive,
-  UniformStruct,
-} from "./primitive.mjs";
+import { BasePrimitive, Kernel, AllocateBuffer, ExecutePrimitive, UniformStruct } from "./primitive.mjs";
 import { DLDFScan } from "./scandldf.mjs";
 import { BinOpAdd } from "./binop.mjs";
-import {
-  randomBitsWGSL,
-  MULHI_WGSL,
-  pmT32JS,
-  pmRandJS,
-  pmBoundedJS,
-  mulhiJS,
-} from "./random.mjs";
+import { randomBitsWGSL, MULHI_WGSL, pmT32JS, pmRandJS, pmBoundedJS, mulhiJS } from "./random.mjs";
 
 const WORKGROUP_SIZE = 256;
 const VALUE_WORDS = {
@@ -85,21 +72,15 @@ export class BijectionPerm extends BasePrimitive {
   constructor(args) {
     super(args);
     if (!(Number.isInteger(this.n) && this.n >= 1 && this.n <= 2 ** 31)) {
-      throw new Error(
-        `${this.constructor.name}: requires an integer n in [1, 2^31]`,
-      );
+      throw new Error(`${this.constructor.name}: requires an integer n in [1, 2^31]`);
     }
     this.seed = (this.seed ?? 0x2545f491) >>> 0;
     this.gather ??= false;
     this.valueType ??= "vec2u";
     if (this.gather && !(this.valueType in VALUE_WORDS)) {
-      throw new Error(
-        `${this.constructor.name}: unknown valueType ${this.valueType}`,
-      );
+      throw new Error(`${this.constructor.name}: unknown valueType ${this.valueType}`);
     }
-    this.knownBuffers = this.gather
-      ? ["inputBuffer", "outputBuffer"]
-      : ["outputBuffer"];
+    this.knownBuffers = this.gather ? ["inputBuffer", "outputBuffer"] : ["outputBuffer"];
     this.workgroupSize = WORKGROUP_SIZE;
     this.datatype = "u32";
     this.phases = ["bijection"];
@@ -146,14 +127,9 @@ export class BijectionPerm extends BasePrimitive {
 
   /** "" if the output is reference() (gathered, with gather), else the first differences */
   validate = (args = {}) => {
-    const out =
-      args.outputBuffer?.cpuBuffer ??
-      args.outputBuffer ??
-      this.getBuffer("outputBuffer").cpuBuffer;
+    const out = args.outputBuffer?.cpuBuffer ?? args.outputBuffer ?? this.getBuffer("outputBuffer").cpuBuffer;
     const inp = this.gather
-      ? (args.inputBuffer?.cpuBuffer ??
-        args.inputBuffer ??
-        this.getBuffer("inputBuffer").cpuBuffer)
+      ? (args.inputBuffer?.cpuBuffer ?? args.inputBuffer ?? this.getBuffer("inputBuffer").cpuBuffer)
       : null;
     const ref = this.reference();
     const w = this.elementWords;
@@ -162,9 +138,7 @@ export class BijectionPerm extends BasePrimitive {
       for (let j = 0; j < w; j++) {
         const expected = this.gather ? inp[ref[i] * w + j] : ref[i];
         if (out[i * w + j] !== expected) {
-          problems.push(
-            `position ${i}${w > 1 ? ` word ${j}` : ""}: expected ${expected}, got ${out[i * w + j]}`,
-          );
+          problems.push(`position ${i}${w > 1 ? ` word ${j}` : ""}: expected ${expected}, got ${out[i * w + j]}`);
           break;
         }
       }
@@ -184,9 +158,7 @@ export class BijectionPerm extends BasePrimitive {
     const T = this.elementType;
     return [
       { name: "outputBuffer", access: "read_write", type: `array<${T}>` },
-      ...(this.gather
-        ? [{ name: "inputBuffer", access: "read", type: `array<${T}>` }]
-        : []),
+      ...(this.gather ? [{ name: "inputBuffer", access: "read", type: `array<${T}>` }] : []),
     ];
   }
   /** output = f(x), or the gathered input value */
@@ -212,12 +184,9 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
 
   /** actions every mode starts with */
   setupActions() {
-    const outputLength =
-      this.getBuffer("outputBuffer")?.size / (4 * this.elementWords);
+    const outputLength = this.getBuffer("outputBuffer")?.size / (4 * this.elementWords);
     if (!(outputLength >= this.n)) {
-      throw new Error(
-        `${this.constructor.name}: outputBuffer must hold n = ${this.n} ${this.elementType}s`,
-      );
+      throw new Error(`${this.constructor.name}: outputBuffer must hold n = ${this.n} ${this.elementType}s`);
     }
     const { params, values } = this.parameters;
     const keys = this.roundKeys;
@@ -264,8 +233,7 @@ const FEISTEL_ROUND_FUNCTIONS = {
   },
   mulshift: {
     wgsl: "((right ^ roundKeys[r]) * 0x9e3779b1u) >> (32u - bp.halfBits)",
-    js: (right, key, h) =>
-      Math.imul((right ^ key) >>> 0, 0x9e3779b1) >>> (32 - h),
+    js: (right, key, h) => Math.imul((right ^ key) >>> 0, 0x9e3779b1) >>> (32 - h),
   },
 };
 
@@ -295,9 +263,7 @@ export class FeistelPerm extends BijectionPerm {
     this.rounds ??= 24;
     this.roundFunction ??= "triple32";
     if (!(this.roundFunction in FEISTEL_ROUND_FUNCTIONS)) {
-      throw new Error(
-        `FeistelPerm: unknown round function ${this.roundFunction}`,
-      );
+      throw new Error(`FeistelPerm: unknown round function ${this.roundFunction}`);
     }
     this.halves ??= "balanced";
     if (!["balanced", "unbalanced"].includes(this.halves))
@@ -321,18 +287,10 @@ export class FeistelPerm extends BijectionPerm {
       gather: this.gather,
       domainBits: this.domainBits,
     };
-    if (!("label" in args))
-      this.label += this.makeParamString([
-        "roundFunction",
-        "rounds",
-        "halves",
-        "gather",
-      ]);
+    if (!("label" in args)) this.label += this.makeParamString(["roundFunction", "rounds", "halves", "gather"]);
   }
   get roundKeys() {
-    return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) =>
-      pmRandJS(this.seed, r, 0x6a09e667),
-    ));
+    return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x6a09e667)));
   }
   get parameters() {
     const { n, halfBits, rounds, lBits, rBits } = this;
@@ -515,8 +473,7 @@ export class SwapOrNotPerm extends BijectionPerm {
       rounds: "u32",
     });
     this.config = { rounds: this.rounds, gather: this.gather };
-    if (!("label" in args))
-      this.label += this.makeParamString(["rounds", "gather"]);
+    if (!("label" in args)) this.label += this.makeParamString(["rounds", "gather"]);
   }
   /** (K_r, k_r) interleaved */
   get roundKeys() {
@@ -552,8 +509,7 @@ fn bijection(x0: u32) -> u32 {
     for (let r = 0; r < this.rounds; r++) {
       const K = keys[2 * r];
       const partner = K >= x ? K - x : K + (n - x);
-      if (pmT32JS((Math.max(x, partner) ^ keys[2 * r + 1]) >>> 0) & 1)
-        x = partner;
+      if (pmT32JS((Math.max(x, partner) ^ keys[2 * r + 1]) >>> 0) & 1) x = partner;
     }
     return x;
   }
@@ -596,8 +552,7 @@ export class MitchellPerm extends BijectionPerm {
   constructor(args) {
     super(args);
     this.mode ??= "scan";
-    if (!["scan", "walk"].includes(this.mode))
-      throw new Error(`MitchellPerm: unknown mode ${this.mode}`);
+    if (!["scan", "walk"].includes(this.mode)) throw new Error(`MitchellPerm: unknown mode ${this.mode}`);
     this.rounds ??= 24;
     const b = Math.max(8, bitWidth(this.n - 1));
     this.domainBits = b;
@@ -631,13 +586,10 @@ export class MitchellPerm extends BijectionPerm {
       rounds: this.rounds,
       domainBits: b,
     };
-    if (!("label" in args))
-      this.label += this.makeParamString(["mode", "rounds", "gather"]);
+    if (!("label" in args)) this.label += this.makeParamString(["mode", "rounds", "gather"]);
   }
   get roundKeys() {
-    return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) =>
-      pmRandJS(this.seed, r, 0x510e527f),
-    ));
+    return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x510e527f)));
   }
   get parameters() {
     const { n, rBits, lBits, rounds } = this;
@@ -733,8 +685,7 @@ ${
     let step = 0;
     const enabled = () => step++ < (this.phaseLimit ?? Infinity);
     const words = Math.ceil(this.tiles / 4) * 4;
-    const dispatch = () =>
-      this.getSimpleDispatchGeometry({ workgroupCount: this.tiles });
+    const dispatch = () => this.getSimpleDispatchGeometry({ workgroupCount: this.tiles });
     return [
       ...this.setupActions(),
       new AllocateBuffer({
@@ -751,10 +702,7 @@ ${
         kernel: this.tileWGSL(false),
         entryPoint: "main",
         label: "MitchellPerm count valid keys",
-        buffers: [
-          { name: "counts", access: "read_write", type: "array<u32>" },
-          ...this.commonBuffers,
-        ],
+        buffers: [{ name: "counts", access: "read_write", type: "array<u32>" }, ...this.commonBuffers],
         getDispatchGeometry: dispatch,
         enable: enabled(),
       }),
@@ -768,11 +716,7 @@ ${
         kernel: this.tileWGSL(true),
         entryPoint: "main",
         label: "MitchellPerm write",
-        buffers: [
-          { name: "offsets", access: "read", type: "array<u32>" },
-          ...this.ioBuffers,
-          ...this.commonBuffers,
-        ],
+        buffers: [{ name: "offsets", access: "read", type: "array<u32>" }, ...this.ioBuffers, ...this.commonBuffers],
         getDispatchGeometry: dispatch,
         enable: enabled(),
       }),

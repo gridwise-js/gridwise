@@ -10,12 +10,7 @@
  *   mitchellscan                       the same, Thrust's scan compaction
  *   swapornot                          swap-or-not, 6 lg n rounds (domain n)
  */
-import {
-  FeistelPerm,
-  KenslerPerm,
-  MitchellPerm,
-  SwapOrNotPerm,
-} from "../src/bijectionperm.mjs";
+import { FeistelPerm, KenslerPerm, MitchellPerm, SwapOrNotPerm } from "../src/bijectionperm.mjs";
 
 export const bijections = {
   feistel4: (o) => new FeistelPerm({ ...o, rounds: 4 }),
@@ -23,8 +18,7 @@ export const bijections = {
   feistel24: (o) => new FeistelPerm({ ...o, rounds: 24 }),
   feistel4u: (o) => new FeistelPerm({ ...o, rounds: 4, halves: "unbalanced" }),
   feistel8u: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "unbalanced" }),
-  feistel24u: (o) =>
-    new FeistelPerm({ ...o, rounds: 24, halves: "unbalanced" }),
+  feistel24u: (o) => new FeistelPerm({ ...o, rounds: 24, halves: "unbalanced" }),
   kensler: (o) => new KenslerPerm(o),
   mitchell: (o) => new MitchellPerm({ ...o, mode: "walk" }),
   mitchellscan: (o) => new MitchellPerm({ ...o, mode: "scan" }),
@@ -38,9 +32,7 @@ export const cpuDevice = { features: new Set(), limits: {}, adapterInfo: {} };
 export function pickBijections(list) {
   return list.split(",").map((name) => {
     if (!bijections[name])
-      throw new Error(
-        `unknown bijection ${name}; choose from ${Object.keys(bijections).join(", ")}`,
-      );
+      throw new Error(`unknown bijection ${name}; choose from ${Object.keys(bijections).join(", ")}`);
     return [name, bijections[name]];
   });
 }
