@@ -39,7 +39,22 @@
  * out[i] = sorted[f(i)] for i < n (f from the GPU primitive, cycle-walked to
  * [0, n)). For a uniformly random permutation this is exactly a stream of
  * independent random bytes (a random shuffle of sorted i.i.d. bytes), so
- * whatever PractRand finds is structure in f. Seeds are random 32-bit values
+ * whatever PractRand finds is structure in f.
+ *
+ * Each byte effectively shows only the top 8 bits of f(i), and PractRand
+ * compares nearby stream positions, so on its own this tests f's top output
+ * bits against its low input bits. Kensler's permute() passes 8 GB at 2^26,
+ * though there flipping input bit 25 always flips output bit 0 (its right
+ * shifts total 25 bits, so at 26 bits that is the only path from the top
+ * bit to bit 0); --reverse-input --rotate=25 puts that pair in view. Two options move the window, each by a fixed bijection, so that an
+ * ideal permutation still gives independent random bytes:
+ *
+ *   --reverse-input   position i shows f(bit-reverse of i in k bits): inputs
+ *                     that differ in high bits become neighbours
+ *   --rotate=r        rank f(x) rotated left by r of its k bits: other output
+ *                     bits become the top 8 the bytes show
+ *
+ * Seeds are random 32-bit values
  * (crypto), or 1, 2, 3, ... with --sequential-seeds (which also tests how
  * well the seed is mixed in). Bytes are random from crypto. The stream ends
  * when its reader stops reading.
@@ -158,11 +173,24 @@ if (mode === "practrand") {
   const name = positional[1];
   const k = Number(positional[2]);
   if (!bijections[name] || !(k >= 1 && k <= 30)) {
-    console.error("usage: node misc/bijection_quality.mjs practrand <bijection> <log2 n> [--sequential-seeds]");
+    console.error(
+      "usage: node misc/bijection_quality.mjs practrand <bijection> <log2 n> [--sequential-seeds] [--reverse-input] [--rotate=r]",
+    );
     process.exit(1);
   }
   const sequential = process.argv.includes("--sequential-seeds");
+  const reverseInput = process.argv.includes("--reverse-input");
+  const rotate = Number(option("rotate") ?? 0) % k;
   const n = 2 ** k;
+  /* stream position -> input (bit-reversed), and output -> the value ranked (rotated) */
+  const order = reverseInput
+    ? Uint32Array.from({ length: n }, (_, i) => {
+        let r = 0;
+        for (let b = 0; b < k; b++) r |= ((i >>> b) & 1) << (k - 1 - b);
+        return r >>> 0;
+      })
+    : null;
+  const rotl = (x) => (((x << rotate) | (x >>> (k - rotate))) & (n - 1)) >>> 0;
   const { createNodeDevice } = await import("./node_device.mjs");
   const { adapter, device } = await createNodeDevice();
   const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
@@ -178,7 +206,9 @@ if (mode === "practrand") {
   const sorted = new Uint8Array(n);
   const out = new Uint8Array(n);
   console.error(
-    `practrand: ${name} on n = ${sizeName(n)}, ${sequential ? "sequential" : "random"} seeds, ${adapter.info.vendor} ${adapter.info.architecture}`,
+    `practrand: ${name} on n = ${sizeName(n)}, ${sequential ? "sequential" : "random"} seeds` +
+      `${reverseInput ? ", inputs bit-reversed" : ""}${rotate ? `, outputs rotated by ${rotate}` : ""}` +
+      `, ${adapter.info.vendor} ${adapter.info.architecture}`,
   );
   for (let s = 1; open; s++) {
     const seed = sequential ? s : randomU32();
@@ -194,7 +224,10 @@ if (mode === "practrand") {
     const counts = new Uint32Array(256);
     for (const b of randomFillSync(out)) counts[b]++;
     for (let v = 0, p = 0; v < 256; v++) sorted.fill(v, p, (p += counts[v]));
-    for (let i = 0; i < n; i++) out[i] = sorted[f[i]];
+    if (order && rotate) for (let i = 0; i < n; i++) out[i] = sorted[rotl(f[order[i]])];
+    else if (order) for (let i = 0; i < n; i++) out[i] = sorted[f[order[i]]];
+    else if (rotate) for (let i = 0; i < n; i++) out[i] = sorted[rotl(f[i])];
+    else for (let i = 0; i < n; i++) out[i] = sorted[f[i]];
     readback.unmap();
     if (open) await write(Buffer.from(out)); /* a copy: out is reused while stdout may still hold it */
   }
