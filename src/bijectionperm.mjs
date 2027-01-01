@@ -535,10 +535,10 @@ export class FeistelPerm extends BijectionPerm {
   }
   bijectionWGSL() {
     if (this.halves === "unbalanced") {
-      const F = (src, bits) =>
+      const F = (src, key, bits) =>
         this.roundFunction === "triple32"
-          ? `pm_t32(${src} ^ roundKeys[r])`
-          : `(((${src} ^ roundKeys[r]) * 0x9e3779b1u) >> (32u - ${bits}))`;
+          ? `pm_t32(${src} ^ roundKeys[${key}])`
+          : `(((${src} ^ roundKeys[${key}]) * 0x9e3779b1u) >> (32u - ${bits}))`;
       return /* wgsl */ `
 ${randomBitsWGSL(null)}
 fn bijection(x: u32) -> u32 {
@@ -546,12 +546,14 @@ fn bijection(x: u32) -> u32 {
   let lMask = (1u << bp.lBits) - 1u;
   var L = x >> bp.rBits;
   var R = x & rMask;
-  for (var r = 0u; r < bp.rounds; r++) {
-    if ((r & 1u) == 0u) {
-      L ^= ${F("R", "bp.lBits")} & lMask;
-    } else {
-      R ^= ${F("L", "bp.rBits")} & rMask;
-    }
+  /* two rounds per iteration, so no round tests which half it updates */
+  var r = 0u;
+  for (; r + 1u < bp.rounds; r += 2u) {
+    L ^= ${F("R", "r", "bp.lBits")} & lMask;
+    R ^= ${F("L", "r + 1u", "bp.rBits")} & rMask;
+  }
+  if (r < bp.rounds) { /* an odd number of rounds */
+    L ^= ${F("R", "r", "bp.lBits")} & lMask;
   }
   return (L << bp.rBits) | R;
 }`;
