@@ -461,11 +461,11 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
 
 const FEISTEL_ROUND_FUNCTIONS = {
   triple32: {
-    wgsl: "pm_t32(right ^ roundKeys[r]) & mask",
+    wgsl: (src, key, bits, mask) => `pm_t32(${src} ^ roundKeys[${key}]) & ${mask}`,
     js: (right, key, h, mask) => pmT32JS((right ^ key) >>> 0) & mask,
   },
   mulshift: {
-    wgsl: "((right ^ roundKeys[r]) * 0x9e3779b1u) >> (32u - bp.halfBits)",
+    wgsl: (src, key, bits) => `((${src} ^ roundKeys[${key}]) * 0x9e3779b1u) >> (32u - ${bits})`,
     js: (right, key, h) => Math.imul((right ^ key) >>> 0, 0x9e3779b1) >>> (32 - h),
   },
 };
@@ -503,12 +503,11 @@ export class FeistelPerm extends BijectionPerm {
       throw new Error(`FeistelPerm: unknown halves ${this.halves}`);
     this.halfBits = Math.max(1, Math.ceil(Math.ceil(Math.log2(this.n)) / 2));
     const b = Math.max(2, bitWidth(this.n - 1));
-    this.lBits = Math.floor(b / 2);
-    this.rBits = Math.ceil(b / 2);
-    this.domainBits = this.halves === "balanced" ? 2 * this.halfBits : b;
+    this.lBits = this.halves === "balanced" ? this.halfBits : Math.floor(b / 2);
+    this.rBits = this.halves === "balanced" ? this.halfBits : Math.ceil(b / 2);
+    this.domainBits = this.lBits + this.rBits;
     this.params = new UniformStruct("FeistelParams", {
       n: "u32",
-      halfBits: "u32",
       rounds: "u32",
       lBits: "u32",
       rBits: "u32",
@@ -527,19 +526,21 @@ export class FeistelPerm extends BijectionPerm {
     return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x6a09e667)));
   }
   get parameters() {
-    const { n, halfBits, rounds, lBits, rBits } = this;
+    const { n, rounds, lBits, rBits } = this;
     return {
       params: this.params,
-      values: { n, halfBits, rounds, lBits, rBits },
+      values: { n, rounds, lBits, rBits },
     };
   }
   bijectionWGSL() {
-    if (this.halves === "unbalanced") {
-      const F = (src, key, bits) =>
-        this.roundFunction === "triple32"
-          ? `pm_t32(${src} ^ roundKeys[${key}])`
-          : `(((${src} ^ roundKeys[${key}]) * 0x9e3779b1u) >> (32u - ${bits}))`;
-      return /* wgsl */ `
+    const F = FEISTEL_ROUND_FUNCTIONS[this.roundFunction].wgsl;
+    const updateL = (key) => `L ^= ${F("R", key, "bp.lBits", "lMask")};`;
+    const updateR = (key) => `R ^= ${F("L", key, "bp.rBits", "rMask")};`;
+    /* A balanced round is also defined to swap the halves. Updating them in
+     * turn needs no swaps, but after an odd number of rounds the halves are
+     * the other way around. */
+    const swapped = this.halves === "balanced" && this.rounds % 2 === 1;
+    return /* wgsl */ `
 ${randomBitsWGSL(null)}
 fn bijection(x: u32) -> u32 {
   let rMask = (1u << bp.rBits) - 1u;
@@ -549,28 +550,13 @@ fn bijection(x: u32) -> u32 {
   /* two rounds per iteration, so no round tests which half it updates */
   var r = 0u;
   for (; r + 1u < bp.rounds; r += 2u) {
-    L ^= ${F("R", "r", "bp.lBits")} & lMask;
-    R ^= ${F("L", "r + 1u", "bp.rBits")} & rMask;
+    ${updateL("r")}
+    ${updateR("r + 1u")}
   }
   if (r < bp.rounds) { /* an odd number of rounds */
-    L ^= ${F("R", "r", "bp.lBits")} & lMask;
+    ${updateL("r")}
   }
-  return (L << bp.rBits) | R;
-}`;
-    }
-    return /* wgsl */ `
-${randomBitsWGSL(null)}
-fn bijection(x: u32) -> u32 {
-  let mask = (1u << bp.halfBits) - 1u;
-  var left = x >> bp.halfBits;
-  var right = x & mask;
-  for (var r = 0u; r < bp.rounds; r++) {
-    let f = ${FEISTEL_ROUND_FUNCTIONS[this.roundFunction].wgsl};
-    let t = right;
-    right = left ^ f;
-    left = t;
-  }
-  return (left << bp.halfBits) | right;
+  return ${swapped ? "(R << bp.lBits) | L" : "(L << bp.rBits) | R"};
 }`;
   }
   bijectionJS(x) {
