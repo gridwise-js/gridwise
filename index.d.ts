@@ -316,6 +316,9 @@ export function randomBitsJS(rng?: PhiloxRng | null): {
   elem: ((i: number) => number) | null;
 };
 export const PHILOX_WGSL: string;
+/** WGSL philox_mulhi(a, b): the high 32 bits of a * b */
+export const MULHI_WGSL: string;
+export function mulhiJS(a: number, b: number): number;
 export function pmMixJS(i: number, seed: number): number;
 export function pmRandJS(a: number, b: number, seed: number): number;
 export function pmBoundedJS(k: number, key: number, seed: number, ctr?: { value: number }, rand?: (a: number, b: number, s: number) => number): number;
@@ -381,8 +384,74 @@ export class ShunPerm extends BasePrimitive {
   validate(args?: { outputBuffer?: Uint32Array }): string;
 }
 
-/** The suffix array of a byte string: prefix doubling over OneSweepSort of
- * the still-tied suffixes (docs/suffix-array.md) */
+export interface BijectionPermOptions {
+  device: GPUDevice;
+  adapter?: GPUAdapter;
+  n: number;
+  seed?: number;
+  /** out[i] = inputBuffer[f(i)] instead of f(i) */
+  gather?: boolean;
+  /** WGSL type of gathered values (default "vec2u") */
+  valueType?: string;
+  /** how f's domain is cut to [0, n): cycle walking, or one-pass scan compaction (n < 2^30);
+   * "auto" (default, except MitchellPerm's "scan") walks when the domain is n, else scans */
+  mode?: "auto" | "walk" | "scan";
+  /** scan: domain indices per invocation (default 4) */
+  perThread?: number;
+  /** scan: reads of an unposted count before recounting that tile (default 1024) */
+  maxSpins?: number;
+  /** scan: count fallbacks, for scanStats() */
+  countFallbacks?: boolean;
+  phaseLimit?: number;
+  label?: string;
+  disableSubgroups?: boolean;
+  [key: string]: any;
+}
+
+/** perm[i] = f(i) for a keyed bijection f of [0, n) (reference() is exact) */
+export class BijectionPerm extends BasePrimitive {
+  n: number;
+  seed: number;
+  gather: boolean;
+  phases: string[];
+  config: { [key: string]: any };
+  constructor(args: BijectionPermOptions);
+  execute(args: { outputBuffer: GPUBuffer; inputBuffer?: GPUBuffer; [key: string]: any }): Promise<void>;
+  /** size of f's domain */
+  readonly domain: number;
+  /** "walk" or "scan": what mode resolves to for this n */
+  readonly resolvedMode: "walk" | "scan";
+  /** the bijection on its whole domain, on the CPU */
+  bijectionJS(x: number): number;
+  /** scan with countFallbacks: totals of the last execute */
+  scanStats(): Promise<{ tiles: number; fallbacks: number; lookbacks: number }>;
+  /** the indices execute() writes (with gather, the input positions it reads) */
+  reference(): Uint32Array;
+  /** "" when the output matches reference() */
+  validate(args?: { outputBuffer?: Uint32Array; inputBuffer?: Uint32Array }): string;
+}
+
+/** Feistel network (balanced halves, domain up to 4n; or unbalanced, domain under 2n) */
+export class FeistelPerm extends BijectionPerm {
+  constructor(
+    args: BijectionPermOptions & { rounds?: number; roundFunction?: "triple32" | "mulshift"; halves?: "balanced" | "unbalanced" }
+  );
+}
+
+/** Kensler's permute() (Pixar 2013): an invertible hash on the next power of two */
+export class KenslerPerm extends BijectionPerm {
+  constructor(args: BijectionPermOptions);
+}
+
+/** Hoang, Morris and Rogaway's swap-or-not cipher on [0, n) */
+export class SwapOrNotPerm extends BijectionPerm {
+  constructor(args: BijectionPermOptions & { rounds?: number });
+}
+
+/** Mitchell et al. (ACM TOPC 2022) as in Thrust's thrust::shuffle; "scan" mode is Thrust's output */
+export class MitchellPerm extends BijectionPerm {
+  constructor(args: BijectionPermOptions & { rounds?: number });
+}
 /** Group elements by bucket (a bin function of the key, up to 256 buckets);
  * unstable. docs/multisplit.md */
 export class Multisplit extends BasePrimitive {
