@@ -1,4 +1,4 @@
-/* How close keyed bijections come to random permutations, two ways (after
+/* How close keyed bijections come to random permutations, three ways (after
  * camel-cdr, github.com/camel-cdr/cauldron, tools/random/permute).
  *
  * ---- bias: avalanche of input and key bits (CPU, JS mirrors) ----
@@ -30,6 +30,16 @@
  * like with the same N. Bias is hash-prospector's measure (nullprogram.com,
  * 2018), and it only sees single-bit avalanche: passing it is necessary, not
  * sufficient.
+ *
+ * ---- small: uniformity at tiny n (CPU, JS mirrors) ----
+ *
+ *   node misc/bijection_quality.mjs small [bijections] [sizes] [--seeds=S]
+ *   node misc/bijection_quality.mjs small feistel8u,feistel8us 3,4,5,6,7,8
+ *
+ * For tiny n every outcome can be counted. Over S seeds, chi-squared tests of
+ * where each index lands (pos) and, for n <= 7, of which of the n!
+ * permutations came out (perm), as z scores: about -2 to 3 is uniform. Walk
+ * and scan order the values differently, so test both.
  *
  * ---- practrand: a byte stream for PractRand (GPU) ----
  *
@@ -167,6 +177,46 @@ if (mode === "bias") {
   process.exit(0);
 }
 
+/* ---------------------------------------------------------------- small */
+
+/** z scores { pos, perm } of maker's permutations of [0, n) over seedCount seeds */
+function smallUniformity(make, n, seedCount) {
+  const zScore = (counts, outcomes, expected, df) => {
+    let chi = (outcomes - counts.length) * expected; /* outcomes never seen */
+    for (const c of counts) chi += (c - expected) ** 2 / expected;
+    return (chi - df) / Math.sqrt(2 * df);
+  };
+  const pos = new Uint32Array(n * n);
+  const perms = new Map();
+  for (let s = 0; s < seedCount; s++) {
+    const out = make({ device: cpuDevice, n, seed: randomU32() }).reference();
+    for (let i = 0; i < n; i++) pos[i * n + out[i]]++;
+    if (n <= 7) perms.set(out.join(), (perms.get(out.join()) ?? 0) + 1);
+  }
+  let factorial = 1;
+  for (let i = 2; i <= n; i++) factorial *= i;
+  return {
+    pos: zScore(pos, n * n, seedCount / n, (n - 1) ** 2),
+    perm: n <= 7 ? zScore([...perms.values()], factorial, seedCount / factorial, factorial - 1) : null,
+  };
+}
+
+if (mode === "small") {
+  const chosen = pickBijections(positional[1] ?? "feistel8u,feistel8us,feistel24u,feistel24us,mitchell,mitchellscan");
+  const sizes = (positional[2] ?? "2,3,4,5,6,7,8,20,100").split(",").map(Number);
+  const seedCount = Number(option("seeds") ?? 60000);
+  console.log(`uniformity at small n over ${seedCount} seeds: z scores, where each index lands / which permutation`);
+  console.log(`${"".padEnd(14)}${sizes.map((n) => `n=${n}`.padStart(14)).join("")}`);
+  for (const [name, make] of chosen) {
+    const cells = sizes.map((n) => {
+      const { pos, perm } = smallUniformity(make, n, seedCount);
+      return `${pos.toFixed(1)} / ${perm === null ? "-" : perm.toFixed(1)}`.padStart(14);
+    });
+    console.log(name.padEnd(14) + cells.join(""));
+  }
+  process.exit(0);
+}
+
 /* ---------------------------------------------------------------- practrand */
 
 if (mode === "practrand") {
@@ -234,5 +284,5 @@ if (mode === "practrand") {
   process.exit(0);
 }
 
-console.error("usage: node misc/bijection_quality.mjs bias|practrand ...   (see the comment at the top)");
+console.error("usage: node misc/bijection_quality.mjs bias|small|practrand ...   (see the comment at the top)");
 process.exit(1);

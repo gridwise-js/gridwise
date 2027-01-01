@@ -18,9 +18,9 @@
 import { FeistelPerm, KenslerPerm, MitchellPerm, SwapOrNotPerm } from "../src/bijectionperm.mjs";
 
 export const bijections = {
-  feistel4: (o) => new FeistelPerm({ ...o, rounds: 4, mode: "walk" }),
-  feistel8: (o) => new FeistelPerm({ ...o, rounds: 8, mode: "walk" }),
-  feistel24: (o) => new FeistelPerm({ ...o, rounds: 24, mode: "walk" }),
+  feistel4: (o) => new FeistelPerm({ ...o, rounds: 4, halves: "balanced", mode: "walk" }),
+  feistel8: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "balanced", mode: "walk" }),
+  feistel24: (o) => new FeistelPerm({ ...o, rounds: 24, halves: "balanced", mode: "walk" }),
   feistel4u: (o) => new FeistelPerm({ ...o, rounds: 4, halves: "unbalanced", mode: "walk" }),
   feistel8u: (o) => new FeistelPerm({ ...o, rounds: 8, halves: "unbalanced", mode: "walk" }),
   feistel24u: (o) => new FeistelPerm({ ...o, rounds: 24, halves: "unbalanced", mode: "walk" }),

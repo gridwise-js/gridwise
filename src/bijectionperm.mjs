@@ -12,8 +12,8 @@
  *
  *   FeistelPerm     Feistel network with a triple32 or multiply-shift round
  *                   function (cheap; a heuristic pseudorandom permutation): on
- *                   balanced h-bit halves, domain 2^(2h) >= n (up to 4n), or on
- *                   unbalanced halves, domain the next power of two (under 2n)
+ *                   unbalanced halves, domain the next power of two (under 2n),
+ *                   or on balanced halves (up to 4n); at least 8 bits
  *   KenslerPerm     Kensler's permute() (Pixar, "Correlated Multi-Jittered
  *                   Sampling", 2013): one invertible hash on the next power of
  *                   two, domain under 2n
@@ -471,17 +471,20 @@ const FEISTEL_ROUND_FUNCTIONS = {
 };
 
 /**
- * FeistelPerm: a Feistel network, cycle-walked to [0, n).
+ * FeistelPerm: a keyed Feistel network on b bits, restricted to [0, n).
  *
- * halves: "balanced" (default) works on h-bit halves, h = ceil(ceil(log2 n) / 2),
- * so the domain is 2^(2h): exactly n for n a power of 4, but up to 4n (n just
- * above an odd power of two), and cycle walking then averages up to 4
- * evaluations per element. "unbalanced" splits b = bit width of n - 1 (at
- * least 2) into a left half of floor(b/2) bits and a right half of ceil(b/2)
- * bits (as Mitchell et al. do), so the domain is under 2n. Its rounds
- * alternate, updating one half from the other: even rounds L ^= F(R), odd
- * rounds R ^= F(L), each F cut to the width of the half it updates. (A
- * balanced round also updates one half, so a round costs the same in both.)
+ * b is the bit width of n - 1, but at least 8 (as in Thrust's shuffle): on
+ * narrower domains a half has so few bits that 8 rounds are visibly
+ * non-uniform (misc/bijection_quality.mjs small).
+ *
+ * halves: "unbalanced" (default) splits the b bits into a left half of
+ * floor(b/2) and a right half of ceil(b/2) bits (as Mitchell et al. do), so
+ * the domain is the next power of two, under 2n (from n = 129 up). Rounds
+ * alternate: even rounds L ^= F(R), odd rounds R ^= F(L), each F cut to the
+ * width of the half it updates. "balanced" makes both halves ceil(b/2) bits,
+ * the classic network, which swaps its halves every round. For even b it is
+ * the same permutation (after an even number of rounds); for odd b its domain
+ * is twice as large, up to 4n, at the same cost per evaluation.
  *
  * Round functions (right half and a 32-bit round key to h bits):
  *   "triple32" (default)  low h bits of triple32(right ^ key): 3 multiplies, 4 xorshifts
@@ -498,13 +501,12 @@ export class FeistelPerm extends BijectionPerm {
     if (!(this.roundFunction in FEISTEL_ROUND_FUNCTIONS)) {
       throw new Error(`FeistelPerm: unknown round function ${this.roundFunction}`);
     }
-    this.halves ??= "balanced";
+    this.halves ??= "unbalanced";
     if (!["balanced", "unbalanced"].includes(this.halves))
       throw new Error(`FeistelPerm: unknown halves ${this.halves}`);
-    this.halfBits = Math.max(1, Math.ceil(Math.ceil(Math.log2(this.n)) / 2));
-    const b = Math.max(2, bitWidth(this.n - 1));
-    this.lBits = this.halves === "balanced" ? this.halfBits : Math.floor(b / 2);
-    this.rBits = this.halves === "balanced" ? this.halfBits : Math.ceil(b / 2);
+    const b = Math.max(8, bitWidth(this.n - 1));
+    this.rBits = Math.ceil(b / 2);
+    this.lBits = this.halves === "balanced" ? this.rBits : Math.floor(b / 2);
     this.domainBits = this.lBits + this.rBits;
     this.params = new UniformStruct("FeistelParams", {
       n: "u32",
@@ -574,7 +576,7 @@ fn bijection(x: u32) -> u32 {
       }
       return ((L << rBits) | R) >>> 0;
     }
-    const h = this.halfBits,
+    const h = this.rBits,
       mask = (2 ** h - 1) >>> 0;
     let left = x >>> h,
       right = (x & mask) >>> 0;

@@ -65,8 +65,10 @@ await thrust.execute({ inputBuffer, outputBuffer });       // n vec2u values eac
 ```
 
 - **`FeistelPerm`**: a Feistel network with a `triple32` (default) or one-multiply `mulshift` round function. Options: `rounds` (default 24), `roundFunction`, and `halves`:
-  - `"balanced"` (default): two `h`-bit halves, so the domain is 2^(2h). That is exactly `n` when `n` is a power of 4, but up to 4n just above an odd power of two, where cycle walking then averages up to 4 evaluations per element.
-  - `"unbalanced"`: the bit width b of n − 1 is split into floor(b/2) and ceil(b/2) bits, as Mitchell et al. do, so the domain is under 2n. Rounds alternate: even rounds update the left half from the right, odd rounds the right from the left, each round function cut to the width of the half it updates. A round costs the same as a balanced one, which also updates one half.
+  - `"unbalanced"` (default): the bit width b of n − 1 is split into floor(b/2) and ceil(b/2) bits, as Mitchell et al. do, so the domain is the next power of two, under 2n. Rounds alternate: even rounds update the left half from the right, odd rounds the right from the left, each round function cut to the width of the half it updates.
+  - `"balanced"`: two halves of ceil(b/2) bits. For even b this is the same permutation (after an even number of rounds). For odd b the domain is twice as large, up to 4n, at the same cost per evaluation, so there is little reason to choose it.
+
+  The domain is never under 8 bits, for either form and as in Thrust: below that, 8 rounds are visibly non-uniform. So for n up to 128 the domain is 256.
 - **`KenslerPerm`**: Andrew Kensler's `permute()` ("Correlated Multi-Jittered Sampling", Pixar Technical Memo 13-01, 2013), as in camel-cdr's [`kensler.c`](https://github.com/camel-cdr/cauldron/blob/main/tools/random/permute/README.md). It is one invertible hash of the low b bits, keyed by the 32-bit seed: XORs with seed bits, multiplies by odd constants, and `x ^= (x & mask) >> s`, about 6 multiplies in all. Its domain is the next power of two, under 2n. camel-cdr measured its avalanche bias as ideal only from 2^23 to 2^25 (and Kensler warned of degradation past 2^27).
 - **`SwapOrNotPerm`**: Hoang, Morris and Rogaway's swap-or-not cipher ("An Enciphering Scheme Based on a Card Shuffle", CRYPTO 2012). It works directly on `[0, n)`. Option: `rounds` (default `6 ceil(log2 n)`).
 - **`MitchellPerm`**: Mitchell, Stokes, Frank and Holmes ("Bandwidth-Optimal Random Shuffling for GPUs", ACM TOPC 2022), ported from NVIDIA Thrust's `thrust::shuffle`. It gives the same output as Thrust, bit for bit, for the same round keys.
@@ -97,7 +99,7 @@ A new keyed bijection is a subclass of `BijectionPerm` that supplies four things
 
 ### How fast are they?
 
-G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027, with Feistel halves unbalanced. Bold is what `"auto"` chooses:
+G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027, with the default halves. Bold is what `"auto"` chooses:
 
 | | M5 Pro, 2^24 | M5 Pro, 2^24 + 1 | V100, 2^24 | V100, 2^24 + 1 |
 |---|---|---|---|---|
@@ -115,17 +117,18 @@ G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027,
 
 ### How random are they?
 
-`misc/bijection_quality.mjs` measures it two ways, and the two miss different flaws:
+`misc/bijection_quality.mjs` measures it three ways, which miss different flaws:
 
 - **`bias`** (CPU): for every input bit and output bit, how often flipping the input bit changes the output bit, against what random permutations show at the same sample count (1.0 is random). It sees every bit pair, but only single-bit changes.
 - **`practrand`** (GPU, after camel-cdr's [method](https://github.com/camel-cdr/cauldron/blob/main/tools/random/permute/README.md)): permute a sorted array of random bytes and feed the result to [PractRand](https://pracrand.sourceforge.net/). A random permutation gives independent random bytes, so whatever PractRand finds is structure in the bijection. The plain stream shows only the top 8 or so output bits against neighbouring inputs; `--reverse-input` (bit-reversed input order) and `--rotate=r` (rotate the output before ranking) move that window, and an ideal permutation still gives random bytes.
+- **`small`** (CPU): at tiny n, count over many seeds where each index lands and which of the n! permutations comes out. This is what set the 8-bit minimum domain: on a 3-bit domain, 8 rounds gave z scores of 20 to 300 at n = 5 to 7; on 8 bits they are consistent with uniform.
 
 Results to 8 GB per run (PractRand 0.94, Apple M5 Pro, December 2026):
 
 | Bijection | Bias test, 2^12 to 2^26 | PractRand |
 |---|---|---|
-| `FeistelPerm`, 4 rounds (either halves) | biased below 2^22 | fails at every size from 2^16 to 2^24 (at 2^24, at 128 MB with inputs bit-reversed) |
-| `FeistelPerm`, 8 rounds (either halves) | clean | passes 32 views at 2^20 and 2^26 (input order × output rotations 0, 8, 16, 24) |
+| `FeistelPerm`, 4 rounds | biased below 2^22 | fails at every size from 2^16 to 2^24 (at 2^24, at 128 MB with inputs bit-reversed) |
+| `FeistelPerm`, 8 rounds | clean, odd widths 2^9 to 2^31 included | passes every view at 2^20 and 2^26 (input order × output rotations 0, 8, 16, 24); odd widths, where the halves differ, not yet tested |
 | `FeistelPerm`, 24 rounds; `MitchellPerm`; `SwapOrNotPerm` | clean | `MitchellPerm` passes at 2^16 to 2^26 |
 | `KenslerPerm` | biased at 2^16 to 2^22; broken from 2^26 | fails at 2^26 at 128 MB with `--reverse-input --rotate=25` (passes the plain stream) |
 
