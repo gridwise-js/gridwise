@@ -1006,7 +1006,7 @@ ${this.fnDeclarations.include("computeLinearizedGridParametersSplit")}
    * bijection's JS mirror), which is a permutation of 0..n-1; with gather,
    * each output is the input value at that index. Phases run to the end. */
   const bijectionClasses = { FeistelPerm, KenslerPerm, SwapOrNotPerm, MitchellPerm };
-  async function runBijectionTest({ cls, n, options }) {
+  async function runBijectionTest({ cls, n, options, trials = 1 }) {
     const primitive = new bijectionClasses[cls]({ device, adapter, n, seed: 0x5eed, ...options });
     const words = options.gather ? 2 : 1;
     const bytes = n * 4 * words;
@@ -1018,7 +1018,7 @@ ${this.fnDeclarations.include("computeLinearizedGridParametersSplit")}
       inputBuffer = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(inputBuffer, 0, input);
     }
-    await primitive.execute({ outputBuffer, ...(inputBuffer && { inputBuffer }) });
+    await primitive.execute({ outputBuffer, ...(inputBuffer && { inputBuffer }), trials });
     const encoder = device.createCommandEncoder();
     encoder.copyBufferToBuffer(outputBuffer, 0, mappable, 0, bytes);
     device.queue.submit([encoder.finish()]);
@@ -1026,6 +1026,10 @@ ${this.fnDeclarations.include("computeLinearizedGridParametersSplit")}
     const output = new Uint32Array(mappable.getMappedRange().slice());
     mappable.unmap();
     let errors = primitive.validate({ outputBuffer: output, inputBuffer: input });
+    if (options.simulateStalls) {
+      const { fallbacks } = await primitive.scanStats();
+      if (fallbacks === 0) errors += "\nsimulated stalls, but no tile fell back";
+    }
     const seen = new Uint8Array(n);
     for (const x of primitive.reference()) {
       if (x >= n || seen[x]++) {
@@ -1479,6 +1483,10 @@ ${randomBitsWGSL(this.rng)}
     ["FeistelPerm", 65537, { halves: "unbalanced", mode: "walk" }],
     ["KenslerPerm", 65537, { mode: "walk" }],
     ["FeistelPerm", 1 << 20, { halves: "unbalanced", rounds: 8 }] /* auto at a power of two: walks */,
+    /* scan's tiles and its fallback (simulateStalls forces it) */
+    ["FeistelPerm", 65537, { mode: "scan", rounds: 4, perThread: 3 }] /* tile does not divide the domain */,
+    ["FeistelPerm", 100003, { mode: "scan", rounds: 4, countFallbacks: true, simulateStalls: 1 }] /* nobody posts */,
+    ["FeistelPerm", 100003, { mode: "scan", rounds: 4, countFallbacks: true, simulateStalls: 3, maxSpins: 1 }],
     ["SwapOrNotPerm", 2, {}],
     ["SwapOrNotPerm", 100003, {}],
     ["MitchellPerm", 7, {}] /* domain 256: mostly invalid keys */,
@@ -1488,6 +1496,10 @@ ${randomBitsWGSL(this.rng)}
     ["MitchellPerm", 4096, { mode: "walk", gather: true }],
   ]) {
     await runTest(`perm  ${cls} n=${n} ${JSON.stringify(options)}`, () => runBijectionTest({ cls, n, options }));
+    /* benchmark() repeats kernels in place: the tile counter and spine must reset */
+    if (n === 65537) {
+      await runTest(`perm  ${cls} n=${n} ${JSON.stringify(options)} trials=3`, () => runBijectionTest({ cls, n, options, trials: 3 }));
+    }
   }
   {
     const hash = (i) => (Math.imul(i ^ 0x2545f491, 0x2c1b3c6d) ^ (i >>> 7)) >>> 0;

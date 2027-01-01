@@ -54,7 +54,7 @@ The iterations run in rounds (reserve both locations of each pending swap with `
 
 ## Keyed bijections: FeistelPerm, KenslerPerm, SwapOrNotPerm, MitchellPerm
 
-These write `perm[i] = f(i)` for a pseudorandom bijection `f` of `[0, n)` chosen by the seed. There are no atomics and no data movement besides one 4-byte write per element. With `gather: true` they write `out[i] = in[f(i)]` instead (64-bit values by default; `valueType` sets the WGSL type). The output depends only on `n` and the seed, and `reference()` computes it on the CPU.
+These write `perm[i] = f(i)` for a pseudorandom bijection `f` of `[0, n)` chosen by the seed. One kernel does it, with no data movement besides one 4-byte write per element. With `gather: true` they write `out[i] = in[f(i)]` instead (64-bit values by default; `valueType` sets the WGSL type). The output depends only on `n` and the seed, and `reference()` computes it on the CPU.
 
 ```js
 import { FeistelPerm, KenslerPerm, SwapOrNotPerm, MitchellPerm } from "gridwise";
@@ -70,13 +70,19 @@ await thrust.execute({ inputBuffer, outputBuffer });       // n vec2u values eac
 - **`KenslerPerm`**: Andrew Kensler's `permute()` ("Correlated Multi-Jittered Sampling", Pixar Technical Memo 13-01, 2013), as in camel-cdr's [`kensler.c`](https://github.com/camel-cdr/cauldron/blob/main/tools/random/permute/README.md). It is one invertible hash of the low b bits, keyed by the 32-bit seed: XORs with seed bits, multiplies by odd constants, and `x ^= (x & mask) >> s`, about 6 multiplies in all. Its domain is the next power of two, under 2n. camel-cdr measured its avalanche bias as ideal only from 2^23 to 2^25 (and Kensler warned of degradation past 2^27).
 - **`SwapOrNotPerm`**: Hoang, Morris and Rogaway's swap-or-not cipher ("An Enciphering Scheme Based on a Card Shuffle", CRYPTO 2012). It works directly on `[0, n)`. Option: `rounds` (default `6 ceil(log2 n)`).
 - **`MitchellPerm`**: Mitchell, Stokes, Frank and Holmes ("Bandwidth-Optimal Random Shuffling for GPUs", ACM TOPC 2022), ported from NVIDIA Thrust's `thrust::shuffle`. It gives the same output as Thrust, bit for bit, for the same round keys.
-  - `mode: "scan"` (default) does what Thrust does: evaluate `f` on its power-of-two domain and compact the values below `n` in index order. Thrust does this in one decoupled-lookback pass. That pass needs forward progress between workgroups, which WebGPU does not promise. So this version uses three steps: count the valid values per tile, run `DLDFScan` on the counts, then evaluate `f` again and write.
+  - `mode: "scan"` (default) is Thrust's output, bit for bit, computed the way Thrust does: one pass that evaluates `f` on its power-of-two domain and compacts the values below `n` in index order.
   - `mode: "walk"` uses cycle walking in one kernel instead.
 
-When `f`'s domain is larger than `n`, every one of these restricts it to `[0, n)` in one of two ways, chosen by `mode`. The default, `"auto"` (except for `MitchellPerm`, whose default is `"scan"`, Thrust's output), walks when the domain is exactly `n` and scans otherwise: on an M5 Pro the faster of the two in each case, by about 2× at 2^k and 1.5× at 2^k + 1.
+When `f`'s domain is larger than `n`, every one of these restricts it to `[0, n)` in one of two ways, chosen by `mode`, each in one kernel. The default, `"auto"` (except for `MitchellPerm`, whose default is `"scan"`, Thrust's output), walks when the domain is exactly `n` (or `n` is at least 2^30) and scans otherwise.
 
 - **`"walk"`**: cycle walking, in one kernel. Apply `f` until the value is below `n`; this always ends, because `i`'s cycle contains `i`. With a domain under 2n the average walk is under 2 evaluations, but each invocation walks a different distance and a subgroup waits for its longest walk, so just above a power of two this costs several times more than at a power of two.
-- **`"scan"`**: Thrust's compaction, as described for `MitchellPerm` above, for any of the bijections. Every invocation does the same work, but `f` is evaluated twice per domain index. The output is a different permutation from walk's: the same `f` restricted to `[0, n)`, in a different order.
+- **`"scan"`**: Thrust's compaction, for any of the bijections, for `n` under 2^30. Every invocation does the same work, and `f` is evaluated once per domain index. The output is a different permutation from walk's: the same `f` restricted to `[0, n)`, in a different order.
+
+**How scan works.** Each workgroup takes the next tile of 1,024 domain indices, evaluates `f` on them, and counts the values below `n`. To know where to write them, it needs the count of every earlier tile. So each tile posts its count to one shared word, looks back over earlier tiles' words, and adds them up until it meets a tile that has already posted the sum of everything up to itself. It then posts its own sum and writes its values.
+
+An earlier tile may not have posted yet, and WebGPU does not promise that its workgroup is still making progress. So a tile waits only so long (`maxSpins`, 1,024 reads) and then counts the missing tile itself, by evaluating `f` on it. This is Thomas Smith's decoupled fallback, which `DLDFScan` also uses. Two things make it much simpler here than in `DLDFScan`: a tile can always be recounted from `f`, with no input to read, and a count never exceeds `n`, so below 2^30 it fits in one atomic word together with its two flags.
+
+On an M5 Pro and a V100 no tile needed the fallback at 1,024 spins. It is there for correctness, and waiting too briefly is costly, because a fallback repeats a whole tile's work: at 4 spins, 8 Feistel rounds fell back about once per tile. To check another GPU, `countFallbacks: true` and `scanStats()` report how often it happens.
 
 None of these is uniform: a keyed bijection reaches at most 2^(key bits) of the n! permutations. Their quality rests on `f` being a good pseudorandom permutation. They are the fastest way to get a permutation that looks random.
 
@@ -91,18 +97,20 @@ A new keyed bijection is a subclass of `BijectionPerm` that supplies four things
 
 ### How fast are they?
 
-G elements/s on an Apple M5 Pro (20 GPU cores), `misc/benchmark_bijections.mjs`, December 2026, with Feistel halves unbalanced:
+G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027, with Feistel halves unbalanced. Bold is what `"auto"` chooses:
 
-| | 2^24 | 2^24 + 1 |
-|---|---|---|
-| `FeistelPerm`, 8 rounds, walk | 13.5 | 2.19 |
-| `FeistelPerm`, 8 rounds, scan | 6.20 | 3.34 |
-| `FeistelPerm`, 8 rounds, auto (the default) | 13.5 | 3.34 |
-| `FeistelPerm`, 24 rounds, auto | 4.93 | 1.18 |
-| `MitchellPerm` (24 rounds; walk / scan) | 6.96 / 3.34 | 1.12 / 1.69 |
-| `KenslerPerm`, auto | 72.8 | 21.7 |
+| | M5 Pro, 2^24 | M5 Pro, 2^24 + 1 | V100, 2^24 | V100, 2^24 + 1 |
+|---|---|---|---|---|
+| `FeistelPerm`, 8 rounds, walk | **13.5** | 2.18 | **42.2** | 7.19 |
+| `FeistelPerm`, 8 rounds, scan | 12.2 | **6.24** | 30.0 | **16.5** |
+| `MitchellPerm` (24 rounds), walk | 6.80 | 1.12 | 14.5 | 2.38 |
+| `MitchellPerm` (24 rounds), scan | 6.41 | 3.24 | 11.7 | 6.27 |
 
-Walking is 6× slower just above a power of two, though the domain only doubles, because a subgroup waits for its longest walk. Scan costs what the domain says: 1.9× slower. Scan still evaluates `f` twice per domain index; a fused single pass, as Thrust does, would evaluate it once, but needs decoupled lookback.
+- **Walking is 6× slower just above a power of two,** though the domain only doubles, because a subgroup waits for its longest walk. Scan costs about what the domain says: 1.8 to 2.0× slower.
+- **A two-pass scan is half as fast.** An earlier version counted, ran `DLDFScan`, and evaluated `f` again to write. One pass is 1.8 to 2.1× its speed at 2^24 + 1.
+- **For a very cheap bijection, walking can win everywhere.** On the V100, `KenslerPerm` walks at 43.6 at 2^24 + 1 and scanned at 36.8 (with tiles of 2,048 indices), so pass `mode: "walk"` there.
+
+`misc/benchmark_bijections.mjs` measures these and checks every output.
 
 ### How random are they?
 

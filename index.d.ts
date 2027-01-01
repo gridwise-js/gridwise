@@ -393,13 +393,22 @@ export interface BijectionPermOptions {
   gather?: boolean;
   /** WGSL type of gathered values (default "vec2u") */
   valueType?: string;
+  /** how f's domain is cut to [0, n): cycle walking, or one-pass scan compaction (n < 2^30);
+   * "auto" (default, except MitchellPerm's "scan") walks when the domain is n, else scans */
+  mode?: "auto" | "walk" | "scan";
+  /** scan: domain indices per invocation (default 4) */
+  perThread?: number;
+  /** scan: reads of an unposted count before recounting that tile (default 1024) */
+  maxSpins?: number;
+  /** scan: count fallbacks, for scanStats() */
+  countFallbacks?: boolean;
   phaseLimit?: number;
   label?: string;
   disableSubgroups?: boolean;
   [key: string]: any;
 }
 
-/** perm[i] = f(i) for a keyed bijection f of [0, n) (no atomics; reference() is exact) */
+/** perm[i] = f(i) for a keyed bijection f of [0, n) (reference() is exact) */
 export class BijectionPerm extends BasePrimitive {
   n: number;
   seed: number;
@@ -408,22 +417,28 @@ export class BijectionPerm extends BasePrimitive {
   config: { [key: string]: any };
   constructor(args: BijectionPermOptions);
   execute(args: { outputBuffer: GPUBuffer; inputBuffer?: GPUBuffer; [key: string]: any }): Promise<void>;
+  /** size of f's domain */
+  readonly domain: number;
+  /** "walk" or "scan": what mode resolves to for this n */
+  readonly resolvedMode: "walk" | "scan";
   /** the bijection on its whole domain, on the CPU */
   bijectionJS(x: number): number;
+  /** scan with countFallbacks: totals of the last execute */
+  scanStats(): Promise<{ tiles: number; fallbacks: number; lookbacks: number }>;
   /** the indices execute() writes (with gather, the input positions it reads) */
   reference(): Uint32Array;
   /** "" when the output matches reference() */
   validate(args?: { outputBuffer?: Uint32Array; inputBuffer?: Uint32Array }): string;
 }
 
-/** Feistel network (balanced halves, domain up to 4n; or unbalanced, domain under 2n), cycle-walked to [0, n) */
+/** Feistel network (balanced halves, domain up to 4n; or unbalanced, domain under 2n) */
 export class FeistelPerm extends BijectionPerm {
   constructor(
     args: BijectionPermOptions & { rounds?: number; roundFunction?: "triple32" | "mulshift"; halves?: "balanced" | "unbalanced" }
   );
 }
 
-/** Kensler's permute() (Pixar 2013): an invertible hash on the next power of two, cycle-walked to [0, n) */
+/** Kensler's permute() (Pixar 2013): an invertible hash on the next power of two */
 export class KenslerPerm extends BijectionPerm {
   constructor(args: BijectionPermOptions);
 }
@@ -435,8 +450,7 @@ export class SwapOrNotPerm extends BijectionPerm {
 
 /** Mitchell et al. (ACM TOPC 2022) as in Thrust's thrust::shuffle; "scan" mode is Thrust's output */
 export class MitchellPerm extends BijectionPerm {
-  scans: BasePrimitive[];
-  constructor(args: BijectionPermOptions & { rounds?: number; mode?: "scan" | "walk" });
+  constructor(args: BijectionPermOptions & { rounds?: number });
 }
 /** Group elements by bucket (a bin function of the key, up to 256 buckets);
  * unstable. docs/multisplit.md */

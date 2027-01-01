@@ -1,6 +1,6 @@
 /**
  * Random permutations from keyed bijections: perm[i] = f(i), where f is a
- * pseudorandom permutation of [0, n) chosen by the seed. No atomics, one
+ * pseudorandom permutation of [0, n) chosen by the seed. One kernel, one
  * 4-byte write per element (or, with gather, out[i] = in[f(i)]).
  *
  *   const perm = new FeistelPerm({ device, n, seed });
@@ -24,47 +24,62 @@
  *                   Thrust's thrust::shuffle implements it, bit for bit
  *
  * A bijection on a domain larger than n is restricted to [0, n) in one of
- * two ways (option mode; "auto", the default except for MitchellPerm, walks
- * when the domain is exactly n and scans otherwise, the faster of the two in
- * each case on an M5 Pro, by about 2x and 1.5x):
+ * two ways (option mode), each in one kernel:
  *
- *   "walk"   cycle walking, in one kernel: apply f until the value is below n
- *            (i's cycle contains i, so this ends). Each invocation walks a different distance, and a
- *            subgroup waits for its longest walk, so just above a power of two
- *            this costs several times the domain's ratio to n.
- *   "scan"   what Thrust does: evaluate f on the whole domain once per index,
- *            keep the values below n, and compact them in index order (count
- *            per 4,096-index tile, DLDFScan of the counts, write, evaluating f
- *            again). Every invocation does the same work; f is evaluated twice
- *            per domain index. The output is a different permutation from
- *            walk's (both are f restricted to [0, n), in different orders).
+ *   "walk"   cycle walking: apply f until the value is below n (i's cycle
+ *            contains i, so this ends). Each invocation walks a different
+ *            distance, and a subgroup waits for its longest walk, so just
+ *            above a power of two this costs several times the domain's ratio
+ *            to n. With a domain of exactly n there is no walking.
+ *   "scan"   what Thrust does: evaluate f once on every index of the domain,
+ *            keep the values below n, and compact them in index order with a
+ *            scan fused into the same pass (see scanWGSL). Every invocation
+ *            does the same work. Needs n < 2^30. The output is a different
+ *            permutation from walk's: both are f restricted to [0, n), in
+ *            different orders.
+ *
+ * "auto", the default except for MitchellPerm, walks when the domain is
+ * exactly n (or n >= 2^30) and scans otherwise. With 8 Feistel rounds, walking
+ * is 1.1x (M5 Pro) and 1.4x (V100) scan's speed at 2^24, and scan is 2.3-2.9x
+ * walking's at 2^24 + 1. (For a bijection as cheap as KenslerPerm's, walking
+ * can win there too, as on a V100.)
  *
  * Fairness: a keyed bijection reaches at most 2^(key bits) of the n!
  * permutations, so none of these is uniform; their quality rests on f being
- * a good pseudorandom permutation. Being atomic-free, the output does not
- * depend on the hardware: reference() computes it on the CPU.
+ * a good pseudorandom permutation. The output does not depend on the
+ * hardware: walk uses no atomics, and scan's only carry counts, whose sums
+ * do not depend on timing. reference() computes it on the CPU.
  *
  * Common options: n (required, 1..2^31), mode, seed (default 0x2545f491), gather
  * (default false: write the permutation; true: out[i] = inputBuffer[f(i)]),
  * valueType (gathered values' WGSL type, default "vec2u"), phaseLimit (run
- * only the first phaseLimit of `phases`).
+ * only the first phaseLimit of `phases`). Scan mode also has:
+ *
+ *   perThread        domain indices per invocation (default 4: of 2, 4, 8 and
+ *                    16, the fastest or within 1% of it at 2^24 + 1, with 8
+ *                    Feistel rounds and Mitchell's 24, on an M5 Pro and a V100)
+ *   maxSpins         reads of an earlier tile's unposted count before counting
+ *                    that tile here (default 1024, which left no fallbacks on
+ *                    those GPUs). Too few is costly: a fallback repeats a whole
+ *                    tile's work, and the dearer f is, the later a tile posts.
+ *                    4 spins gave 0.8-1.3 fallbacks per tile with 8 rounds
+ *   countFallbacks   count fallbacks and lookback steps, for scanStats()
+ *   simulateStalls   testing: tiles that are multiples of this never post, so
+ *                    every later tile must fall back over them
  *
  * Buffers: outputBuffer (n u32s, or n values with gather), inputBuffer
- * (gather only). Internal: round keys, parameters (and, in scan mode, the
- * tile counts and offsets; `scans` holds the nested scan primitive, which a
- * caller may substitute).
+ * (gather only). Internal: round keys, parameters and, in scan mode, one word
+ * per tile (`spine`) and the tile counter (`bump`).
  *
  * Origin: written for the random-permutations paper (Owens et al.), where the
  * round keys are derived from the seed exactly as here.
  */
-import { BasePrimitive, Kernel, AllocateBuffer, ExecutePrimitive, UniformStruct } from "./primitive.mjs";
-import { DLDFScan } from "./scandldf.mjs";
+import { BasePrimitive, Kernel, AllocateBuffer, UniformStruct } from "./primitive.mjs";
 import { BinOpAdd } from "./binop.mjs";
 import { randomBitsWGSL, MULHI_WGSL, pmT32JS, pmRandJS, pmBoundedJS, mulhiJS } from "./random.mjs";
 
 const WORKGROUP_SIZE = 256;
-const SCAN_PER_THREAD = 16; /* scan mode: indices per invocation */
-const SCAN_TILE = WORKGROUP_SIZE * SCAN_PER_THREAD;
+const SCAN_MAX_N = 2 ** 30; /* scan mode: a count and two flags share 32 bits */
 const bitWidth = (x) => (x === 0 ? 0 : 32 - Math.clz32(x));
 const VALUE_WORDS = {
   u32: 1,
@@ -100,18 +115,35 @@ export class BijectionPerm extends BasePrimitive {
     this.knownBuffers = this.gather ? ["inputBuffer", "outputBuffer"] : ["outputBuffer"];
     this.workgroupSize = WORKGROUP_SIZE;
     this.datatype = "u32";
-    this.binop = new BinOpAdd({ datatype: "u32" }); /* scan mode's tile scans */
+    this.binop = new BinOpAdd({ datatype: "u32" }); /* scan mode's workgroup scans */
+    if (this.mode === "scan" && this.n >= SCAN_MAX_N) {
+      throw new Error(`${this.constructor.name}: mode "scan" needs n < 2^30; use mode "walk"`);
+    }
+    this.perThread ??= 4;
+    this.maxSpins ??= 1024;
+    this.countFallbacks ??= false;
+    this.simulateStalls ??= 0;
+    for (const [name, least] of [
+      ["perThread", 1],
+      ["maxSpins", 1],
+      ["simulateStalls", 0],
+    ]) {
+      if (!(Number.isInteger(this[name]) && this[name] >= least)) {
+        throw new Error(`${this.constructor.name}: ${name} must be an integer of at least ${least}`);
+      }
+    }
   }
   get defaultMode() {
     return "auto";
   }
   /** the mode that runs: "auto" walks when the domain is n (one evaluation
-   * per element, no walking) and scans otherwise */
+   * per element, no walking) or n is too large for scan, and scans otherwise */
   get resolvedMode() {
-    return this.mode === "auto" ? (this.domain === this.n ? "walk" : "scan") : this.mode;
+    if (this.mode !== "auto") return this.mode;
+    return this.domain === this.n || this.n >= SCAN_MAX_N ? "walk" : "scan";
   }
   get phases() {
-    return this.resolvedMode === "scan" ? ["count valid keys", "scan", "write"] : ["bijection"];
+    return [this.resolvedMode === "scan" ? "scan" : "bijection"];
   }
   /** the bijection's domain: 2^domainBits (n when a subclass sets none) */
   get domain() {
@@ -119,7 +151,7 @@ export class BijectionPerm extends BasePrimitive {
   }
   /** scan mode's tiles */
   get tiles() {
-    return Math.ceil(this.domain / SCAN_TILE);
+    return Math.ceil(this.domain / (WORKGROUP_SIZE * this.perThread));
   }
 
   /** WGSL type of an output element */
@@ -244,23 +276,57 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
     ];
   }
 
-  /** scan mode: count the valid values in each tile, or (write) recompute
-   * them and write each at its offset */
-  tileWGSL = (write) => () => /* wgsl */ `
-${this.fnDeclarations.include("wgScan", "computeLinearizedGridParametersSplit")}
+  /** scan mode: thrust::shuffle's compaction, in one pass. Each workgroup
+   * takes the next tile (256 * perThread domain indices) from an atomic
+   * counter, evaluates f on it, counts the values below n, and posts the count
+   * to the tile's word of `spine`. It then looks back over earlier tiles,
+   * adding their counts until it meets one that has posted its inclusive sum
+   * (the count of everything up to and including it), posts its own inclusive
+   * sum, and writes its values.
+   *
+   * WebGPU does not promise that an earlier workgroup makes progress, so
+   * waiting for its count could hang. As in DLDFScan (Thomas Smith's decoupled
+   * fallback), a workgroup that has read the same unposted word maxSpins times
+   * stops waiting and counts that tile's values itself, by evaluating f on it.
+   *
+   * This does not use DLDFScan, which scans a buffer; here the values come
+   * from f, and the same invocations must write them. It is also simpler: a
+   * sum never exceeds n, so for n < 2^30 it shares one atomic u32 with its two
+   * flags, is never torn, and needs one invocation to look back and no
+   * subgroups. Only relaxed atomics on that one word are used; no tile reads
+   * another's output. */
+  scanWGSL = () => {
+    const posts = this.simulateStalls ? `(tile % ${this.simulateStalls}u) != 0u` : "true";
+    const count = (i) => (this.countFallbacks ? `atomicAdd(&stats[${i}], 1u);` : "");
+    return /* wgsl */ `
+${this.fnDeclarations.include("wgScan")}
 ${this.bijectionWGSL()}
+
+const PER_THREAD = ${this.perThread}u;
+const TILE = ${WORKGROUP_SIZE}u * PER_THREAD;
+const INVALID = 0xffffffffu;
+/* a word of spine: 0 until posted, then one flag and a count */
+const READY = 0x40000000u;      /* this tile's count */
+const INCLUSIVE = 0x80000000u;  /* the count of every tile up to this one */
+const COUNT = 0x3fffffffu;
+const NONE = 0xffffffffu;
+
+var<workgroup> wgTile: u32;
+var<workgroup> wgStalled: u32;  /* the tile to fall back on, or NONE: lookback is done */
+var<workgroup> wgBefore: u32;   /* the count of every earlier tile */
 
 @compute @workgroup_size(${WORKGROUP_SIZE})
 fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform) {
-  ${this.fnDeclarations.computeLinearizedGridParametersSplit()}
-  let tile = wgid;
-  if (tile * ${SCAN_TILE}u >= sp.domain) { return; }  /* past the last tile (a split dispatch) */
-  let base = tile * ${SCAN_TILE}u + builtinsNonuniform.lidx * ${SCAN_PER_THREAD}u;
-  var keys: array<u32, ${SCAN_PER_THREAD}>;
+  let lidx = builtinsNonuniform.lidx;
+  if (lidx == 0u) { wgTile = atomicAdd(&bump, 1u); }
+  let tile = workgroupUniformLoad(&wgTile);
+  if (tile >= sp.tiles) { return; }  /* past the last tile (a split dispatch) */
+
+  var keys: array<u32, PER_THREAD>;
   var c = 0u;
-  for (var k = 0u; k < ${SCAN_PER_THREAD}u; k++) {
-    let i = base + k;
-    keys[k] = 0xffffffffu;
+  for (var k = 0u; k < PER_THREAD; k++) {
+    let i = tile * TILE + lidx * PER_THREAD + k;
+    keys[k] = INVALID;
     if (i < sp.domain) {
       let key = bijection(i);
       if (key < bp.n) { keys[k] = key; c += 1u; }
@@ -268,68 +334,103 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
   }
   var total: u32;
   let prefix = wgExclusiveScan(c, &total, builtinsUniform, builtinsNonuniform);
-${
-  write
-    ? /* wgsl */ `  var pos = offsets[tile] + prefix;
-  for (var k = 0u; k < ${SCAN_PER_THREAD}u; k++) {
-    if (keys[k] != 0xffffffffu) { outputBuffer[pos] = ${this.emit("keys[k]")}; pos += 1u; }
-  }`
-    : /* wgsl */ `  if (builtinsNonuniform.lidx == 0u) { counts[tile] = total; }`
-}
+  if (lidx == 0u && ${posts}) {
+    atomicStore(&spine[tile], total | select(READY, INCLUSIVE, tile == 0u));
+  }
+
+  /* invocation 0's state: before is the count of tiles [next, tile) */
+  var before = 0u;
+  var next = tile;
+  loop {
+    if (lidx == 0u) {
+      var spins = 0u;
+      while (next > 0u && spins < ${this.maxSpins}u) {
+        let word = atomicLoad(&spine[next - 1u]);
+        if (word == 0u) { spins += 1u; continue; }
+        ${count(1)}
+        before += word & COUNT;
+        next = select(next - 1u, 0u, (word & INCLUSIVE) != 0u);
+        spins = 0u;
+      }
+      wgStalled = select(next - 1u, NONE, next == 0u);
+    }
+    let stalled = workgroupUniformLoad(&wgStalled);
+    if (stalled == NONE) { break; }
+
+    /* fallback: count the stalled tile's values here */
+    var c2 = 0u;
+    for (var k = 0u; k < PER_THREAD; k++) {
+      let i = stalled * TILE + lidx * PER_THREAD + k;
+      if (i < sp.domain) { c2 += select(0u, 1u, bijection(i) < bp.n); }
+    }
+    var total2: u32;
+    _ = wgExclusiveScan(c2, &total2, builtinsUniform, builtinsNonuniform);
+    if (lidx == 0u) {
+      ${count(0)}
+      /* post it for others; max never replaces INCLUSIVE with READY, and if
+       * the tile posted meanwhile, its word (perhaps INCLUSIVE) is as good */
+      let mine = total2 | select(READY, INCLUSIVE, stalled == 0u);
+      let word = max(mine, atomicMax(&spine[stalled], mine));
+      before += word & COUNT;
+      next = select(stalled, 0u, (word & INCLUSIVE) != 0u);
+    }
+  }
+  if (lidx == 0u) {
+    if (${posts}) { atomicStore(&spine[tile], (before + total) | INCLUSIVE); }
+    wgBefore = before;
+  }
+
+  var pos = workgroupUniformLoad(&wgBefore) + prefix;
+  for (var k = 0u; k < PER_THREAD; k++) {
+    if (keys[k] != INVALID) { outputBuffer[pos] = ${this.emit("keys[k]")}; pos += 1u; }
+  }
 }`;
+  };
 
   scanCompute() {
-    let step = 0;
-    const enabled = () => step++ < (this.phaseLimit ?? Infinity);
-    const tiles = this.tiles;
-    const words = Math.ceil(tiles / 4) * 4;
-    const dispatch = () => this.getSimpleDispatchGeometry({ workgroupCount: tiles });
-    this.scanParams ??= new UniformStruct("ScanParams", { domain: "u32" });
-    this.scans ??= [
-      new DLDFScan({
-        device: this.device,
-        adapter: this.adapter,
-        datatype: "u32",
-        type: "exclusive",
-        binop: new BinOpAdd({ datatype: "u32" }),
-        ...(this.disableSubgroups && { disableSubgroups: true }),
-      }),
-    ];
-    const name = this.constructor.name;
-    const sp = { name: "sp", buffer: "scanParams", uniform: this.scanParams };
+    const { tiles, domain } = this;
+    this.scanParams ??= new UniformStruct("ScanParams", { domain: "u32", tiles: "u32" });
+    const atomics = (name) => ({ name, access: "read_write", type: "array<atomic<u32>>" });
     return [
       ...this.setupActions(),
-      this.scanParams.allocate("scanParams", { domain: this.domain }),
-      new AllocateBuffer({ label: "counts", size: words * 4, clearBufferOnReuse: false }),
-      new AllocateBuffer({ label: "offsets", size: words * 4, clearBufferOnReuse: false }),
+      this.scanParams.allocate("scanParams", { domain, tiles }),
+      /* all cleared on every execute */
+      new AllocateBuffer({ label: "spine", size: Math.max(16, tiles * 4) }),
+      new AllocateBuffer({ label: "bump", size: 16 }),
+      ...(this.countFallbacks ? [new AllocateBuffer({ label: "stats", size: 16 })] : []),
       new Kernel({
-        kernel: this.tileWGSL(false),
+        kernel: this.scanWGSL,
         entryPoint: "main",
-        label: `${name} count valid keys`,
-        buffers: [{ name: "counts", access: "read_write", type: "array<u32>" }, ...this.commonBuffers, sp],
-        getDispatchGeometry: dispatch,
-        enable: enabled(),
-      }),
-      new ExecutePrimitive({
-        primitive: this.scans[0],
-        buffers: { inputBuffer: "counts", outputBuffer: "offsets" },
-        label: `${name} scan`,
-        enable: enabled(),
-      }),
-      new Kernel({
-        kernel: this.tileWGSL(true),
-        entryPoint: "main",
-        label: `${name} write`,
+        label: `${this.constructor.name} scan`,
         buffers: [
-          { name: "offsets", access: "read", type: "array<u32>" },
+          atomics("spine"),
+          { name: "bump", access: "read_write", type: "atomic<u32>" },
+          ...(this.countFallbacks ? [atomics("stats")] : []),
           ...this.ioBuffers,
           ...this.commonBuffers,
-          sp,
+          { name: "sp", buffer: "scanParams", uniform: this.scanParams },
         ],
-        getDispatchGeometry: dispatch,
-        enable: enabled(),
+        resetBuffersForBenchmarkingOnly: ["spine", "bump"],
+        getDispatchGeometry: () => this.getSimpleDispatchGeometry({ workgroupCount: tiles }),
+        enable: 0 < (this.phaseLimit ?? Infinity),
       }),
     ];
+  }
+
+  /** scan mode with countFallbacks: { tiles, fallbacks, lookbacks } of the
+   * last execute (summed over its trials) */
+  async scanStats() {
+    if (!this.countFallbacks || this.resolvedMode !== "scan") {
+      throw new Error(`${this.constructor.name}: scanStats() needs scan mode and countFallbacks: true`);
+    }
+    const readback = this.device.createBuffer({ size: 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const encoder = this.device.createCommandEncoder();
+    encoder.copyBufferToBuffer(this.getBuffer("stats").buffer.buffer, 0, readback, 0, 8);
+    this.device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const [fallbacks, lookbacks] = new Uint32Array(readback.getMappedRange());
+    readback.destroy();
+    return { tiles: this.tiles, fallbacks, lookbacks };
   }
 
   compute() {
@@ -352,9 +453,7 @@ ${
   }
 
   get bytesTransferred() {
-    return (
-      this.n * 4 * this.elementWords * (this.gather ? 2 : 1) + (this.resolvedMode === "scan" ? this.tiles * 4 * 3 : 0)
-    );
+    return this.n * 4 * this.elementWords * (this.gather ? 2 : 1);
   }
 }
 
@@ -664,10 +763,10 @@ fn bijection(x0: u32) -> u32 {
  *   R' = ((u32(product) << (r_bits - l_bits)) | (R >> l_bits)) & r_mask
  * result (L << r_bits) | R.
  *
- * Modes (see the top): "scan", the default, is Thrust's output, bit for bit.
- * Thrust fuses it into one decoupled-lookback pass (one evaluation per
- * index); that needs forward progress between workgroups, which WebGPU does
- * not promise. "walk": for n a power of two (>= 256) the domain is n and this
+ * Modes (see the top): "scan", the default, is Thrust's output, bit for bit,
+ * computed as Thrust does, in one pass that evaluates f once per index
+ * (plus a fallback, since WebGPU does not promise forward progress between
+ * workgroups). "walk": for n a power of two (>= 256) the domain is n and this
  * is exactly Thrust's output too.
  * Options: rounds (default 24, Thrust's). Round key r is
  * pmRandJS(seed, r, 0x510e527f).
