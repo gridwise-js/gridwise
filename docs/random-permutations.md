@@ -98,17 +98,18 @@ A new keyed bijection is a subclass of `BijectionPerm` that supplies four things
 
 ### How fast are they?
 
-G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027. Bold is the faster mode:
+G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027. Bold is the faster mode. (The M5 Pro was measured before the rounds were unrolled.)
 
 | | M5 Pro, 2^24 | M5 Pro, 2^24 + 1 | V100, 2^24 | V100, 2^24 + 1 |
 |---|---|---|---|---|
-| `FeistelPerm`, 8 rounds, walk | **18.7** | **17.4** | **50.8** | **43.4** |
-| `FeistelPerm`, 8 rounds, scan | 16.4 | 15.5 | 33.2 | 30.2 |
-| `MitchellPerm` (24 rounds), walk | **7.02** | 1.12 | **14.5** | 2.38 |
-| `MitchellPerm` (24 rounds), scan | 6.05 | **3.24** | 11.7 | **6.27** |
+| `FeistelPerm`, 8 rounds, walk | **18.7** | **17.4** | **80.5** | **64.6** |
+| `FeistelPerm`, 8 rounds, scan | 16.4 | 15.5 | 35.6 | 34.8 |
+| `MitchellPerm` (24 rounds), walk | **7.02** | 1.12 | **23.5** | 3.97 |
+| `MitchellPerm` (24 rounds), scan | 6.05 | **3.24** | 19.3 | **9.71** |
 
-- **Fitting the domain beats compacting a larger one.** An earlier `FeistelPerm` worked on the next power of two, as Mitchell et al. do. At 2^24 + 1, with the same round loop, it ran at 8.3 (M5 Pro) and 18.7 (V100) with scan. Sizes that are not powers of two now cost 7% (M5 Pro) and 15% (V100) more than 2^24, for the modular addition.
-- **Each loop iteration runs two rounds,** one per half, so no round tests which half is its own. Against testing every round, that made walking 1.38× as fast on the M5 Pro and 1.19× on the V100 at 2^24.
+- **Fitting the domain beats compacting a larger one.** An earlier `FeistelPerm` worked on the next power of two, as Mitchell et al. do. At 2^24 + 1 on the V100, both with looped rounds, it ran at 18.7 with scan and the fitted one at 43.4. Sizes that are not powers of two now cost about 20% more than 2^24 there, for the modular addition.
+- **Unrolling the rounds matters in WebGPU.** JavaScript writes out every round, naming its key in a uniform. As a loop over a storage buffer of keys, which WebGPU bounds-checks at every access, `FeistelPerm` ran at 50.8 instead of 80.5 at 2^24 on the V100, and `MitchellPerm` at 14.5 instead of 23.5.
+- **That is close to CUDA.** The same bijection in CUDA runs at 84.7 and 70.4 on the same V100, and NVIDIA's own `thrust::shuffle_copy` (3.6.1, which `MitchellPerm` ports) at 22.1 and 11.2 when it reuses its temporary memory.
 - **On a power-of-two domain, walking is about 6× slower just above a power of two,** though the domain only doubles, because a subgroup waits for its longest walk. Scan costs about what the domain says: 1.9× slower.
 - **A two-pass scan is half as fast.** An earlier version counted, ran `DLDFScan`, and evaluated `f` again to write.
 - **For a very cheap bijection, walking can win anyway.** On the V100, `KenslerPerm` walks at 43.6 at 2^24 + 1 and scanned at 36.8 (with tiles of 2,048 indices), so pass `mode: "walk"` there.
@@ -128,7 +129,7 @@ Results to 8 GB per run (PractRand 0.94, Apple M5 Pro, December 2026):
 | Bijection | Bias test, 2^12 to 2^26 | PractRand |
 |---|---|---|
 | `FeistelPerm`, 4 rounds | biased below 2^22 | fails at every size from 2^16 to 2^24 (at 2^24, at 128 MB with inputs bit-reversed) |
-| `FeistelPerm`, 8 rounds | clean, odd widths 2^9 to 2^31 included | passes every view at 2^20 and 2^26 (input order × output rotations 0, 8, 16, 24); odd widths, where the halves differ, not yet tested |
+| `FeistelPerm`, 8 rounds | clean, at powers of two and between them | PRACTRAND_PENDING |
 | `FeistelPerm`, 24 rounds; `MitchellPerm`; `SwapOrNotPerm` | clean | `MitchellPerm` passes at 2^16 to 2^26 |
 | `KenslerPerm` | biased at 2^16 to 2^22; broken from 2^26 | fails at 2^26 at 128 MB with `--reverse-input --rotate=25` (passes the plain stream) |
 
