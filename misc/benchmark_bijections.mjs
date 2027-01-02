@@ -76,7 +76,7 @@ for (const [name, make] of chosen) {
       counted.destroy();
     }
     outputBuffer.destroy();
-    const domain = 2 ** perm.domainBits / n;
+    const domain = perm.domain / n;
     perm.destroy();
     line += `${(n / ns).toFixed(2)} [${domain.toFixed(2)}]${fallbacks}${wrong}`.padStart(18);
   }
