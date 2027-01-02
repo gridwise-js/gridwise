@@ -394,7 +394,7 @@ export interface BijectionPermOptions {
   /** WGSL type of gathered values (default "vec2u") */
   valueType?: string;
   /** how f's domain is cut to [0, n): cycle walking, or one-pass scan compaction (n < 2^30);
-   * "auto" (default, except MitchellPerm's "scan") walks when the domain is n, else scans */
+   * "auto" (default, except MitchellPerm's "scan") walks when the domain is at most 1.01n, else scans */
   mode?: "auto" | "walk" | "scan";
   /** scan: domain indices per invocation (default 4) */
   perThread?: number;
@@ -431,10 +431,10 @@ export class BijectionPerm extends BasePrimitive {
   validate(args?: { outputBuffer?: Uint32Array; inputBuffer?: Uint32Array }): string;
 }
 
-/** Feistel network (balanced halves, domain up to 4n; or unbalanced, domain under 2n) */
+/** Feistel network on a domain fitted to n: about n + sqrt(n) values */
 export class FeistelPerm extends BijectionPerm {
   constructor(
-    args: BijectionPermOptions & { rounds?: number; roundFunction?: "triple32" | "mulshift"; halves?: "balanced" | "unbalanced" }
+    args: BijectionPermOptions & { rounds?: number; roundFunction?: "triple32" | "mulshift" }
   );
 }
 

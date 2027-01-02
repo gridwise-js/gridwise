@@ -2,7 +2,7 @@
  * above them, where cycle walking costs the most.
  *
  *   node misc/benchmark_bijections.mjs [bijections] [sizes]
- *   node misc/benchmark_bijections.mjs feistel4,feistel4u,kensler,mitchell 22,22+1,24,24+1,26,26+1
+ *   node misc/benchmark_bijections.mjs feistel4,feistel8,kensler,mitchell 22,22+1,24,24+1,26,26+1
  *
  * Bijections are named in misc/bijection_configs.mjs (default: all but
  * swapornot); sizes are log2 n, with +m for 2^k + m (default
@@ -18,8 +18,7 @@ import { pickBijections, parseSizes, sizeName } from "./bijection_configs.mjs";
 
 const positional = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const chosen = pickBijections(
-  positional[0] ??
-    "feistel4,feistel8,feistel4u,feistel8u,feistel24u,feistel4us,feistel8us,feistel24us,kensler,kenslerscan,mitchell,mitchellscan",
+  positional[0] ?? "feistel4,feistel8,feistel24,feistel8s,kensler,kenslerscan,mitchell,mitchellscan",
 );
 const sizes = parseSizes(positional[1] ?? "22,22+1,24,24+1,26,26+1");
 
@@ -76,7 +75,7 @@ for (const [name, make] of chosen) {
       counted.destroy();
     }
     outputBuffer.destroy();
-    const domain = 2 ** perm.domainBits / n;
+    const domain = perm.domain / n;
     perm.destroy();
     line += `${(n / ns).toFixed(2)} [${domain.toFixed(2)}]${fallbacks}${wrong}`.padStart(18);
   }

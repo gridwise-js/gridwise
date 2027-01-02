@@ -1,20 +1,26 @@
-/* How close keyed bijections come to random permutations, two ways (after
+/* How close keyed bijections come to random permutations, three ways (after
  * camel-cdr, github.com/camel-cdr/cauldron, tools/random/permute).
  *
  * ---- bias: avalanche of input and key bits (CPU, JS mirrors) ----
  *
- *   node misc/bijection_quality.mjs bias [bijections] [log2 sizes] [--samples=N] [--seeds=S]
+ *   node misc/bijection_quality.mjs bias [bijections] [sizes] [--samples=N] [--seeds=S]
  *   node misc/bijection_quality.mjs bias feistel4,feistel8,kensler 16,20,24
+ *   node misc/bijection_quality.mjs bias feistel8 16+1,20+12345
  *
- * For each bijection f on its own power-of-two domain of D bits (n = 2^k;
- * balanced Feistel rounds an odd k up to D = k + 1), over N random inputs x
- * spread over S seeds:
+ * Sizes are log2 n, or k+m for 2^k + m. Test a bijection whose domain follows
+ * n (FeistelPerm) at sizes that are not powers of two as well: the arithmetic
+ * differs there.
+ *
+ * For each bijection f, on its own domain if that is a power of two, else restricted to [0, n) by
+ * cycle walking, over N random inputs x spread over S seeds:
  *
  *   input bits  P(bit j of f(x) changes when bit i of x is flipped), all i, j < D
  *   key bits    P(bit j of f(x) changes when bit b of the 32-bit seed is flipped)
  *
  * An ideal permutation changes each bit with probability 1/2 (input flips:
- * 2^(D-1) / (2^D - 1), since f(x') never equals f(x)). The tool reports
+ * 2^(D-1) / (2^D - 1), since f(x') never equals f(x)). On [0, n), flips that
+ * leave the range are skipped, and the ideal for output bit j is the chance
+ * that two different values below n differ there. The tool reports
  *
  *   bias/noise   sqrt(mean over (i, j) of (p_ij - ideal)^2), divided by what
  *                a random permutation would show: sampling noise, plus (small
@@ -31,9 +37,20 @@
  * 2018), and it only sees single-bit avalanche: passing it is necessary, not
  * sufficient.
  *
+ * ---- small: uniformity at tiny n (CPU, JS mirrors) ----
+ *
+ *   node misc/bijection_quality.mjs small [bijections] [sizes] [--seeds=S]
+ *   node misc/bijection_quality.mjs small feistel8,feistel8s 3,4,5,6,7,8
+ *
+ * For tiny n every outcome can be counted. Over S seeds, chi-squared tests of
+ * where each index lands (pos) and, for n <= 7, of which of the n!
+ * permutations came out (perm), and the share of odd permutations (odd, ideal
+ * 1/2), as z scores: about -2 to 3 is uniform (odd: -3 to 3). Walk and scan
+ * order the values differently, so test both.
+ *
  * ---- practrand: a byte stream for PractRand (GPU) ----
  *
- *   node misc/bijection_quality.mjs practrand <bijection> <log2 n> | RNG_test stdin8 -tf 2 -te 1 -tlmax 34
+ *   node misc/bijection_quality.mjs practrand <bijection> <size> | RNG_test stdin8 -tf 2 -te 1 -tlmax 34
  *
  * For seed after seed: fill an array of n random bytes, sort it, and write
  * out[i] = sorted[f(i)] for i < n (f from the GPU primitive, cycle-walked to
@@ -49,6 +66,9 @@
  * bit to bit 0); --reverse-input --rotate=25 puts that pair in view. Two options move the window, each by a fixed bijection, so that an
  * ideal permutation still gives independent random bytes:
  *
+ * (For n not a power of two, each is taken on the next one and restricted to
+ * [0, n), which is still a fixed bijection.)
+ *
  *   --reverse-input   position i shows f(bit-reverse of i in k bits): inputs
  *                     that differ in high bits become neighbours
  *   --rotate=r        rank f(x) rotated left by r of its k bits: other output
@@ -60,7 +80,7 @@
  * when its reader stops reading.
  */
 import { randomFillSync } from "node:crypto";
-import { bijections, cpuDevice, pickBijections, sizeName } from "./bijection_configs.mjs";
+import { bijections, cpuDevice, pickBijections, parseSizes, sizeName } from "./bijection_configs.mjs";
 
 const positional = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const option = (name) => process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -70,7 +90,7 @@ const randomU32 = () => randomFillSync(new Uint32Array(1))[0];
 
 /* ---------------------------------------------------------------- bias */
 
-/** a random permutation of [0, 2^D) as a bijection: { domainBits, bijectionJS } */
+/** a random permutation of [0, 2^D) as a bijection: { domain, bijectionJS } */
 function randomPermutation(D) {
   const size = 2 ** D;
   const table = Uint32Array.from({ length: size }, (_, i) => i);
@@ -81,85 +101,116 @@ function randomPermutation(D) {
     table[i] = table[j];
     table[j] = t;
   }
-  return { domainBits: D, bijectionJS: (x) => table[x] };
+  return { domain: size, bijectionJS: (x) => table[x] };
 }
 
-/** { input: { ratio, maxZ }, key: { ratio, maxZ } } for maker at n = 2^k */
-function bias(make, k, samples, seedCount) {
-  const n = 2 ** k;
+/** { input: { ratio, maxZ }, key: { ratio, maxZ } } for maker at n */
+function bias(make, n, samples, seedCount) {
   const seeds = Array.from({ length: seedCount }, randomU32);
   const isRandom = make === "random";
-  const first = isRandom ? randomPermutation(k) : make({ device: cpuDevice, n, seed: seeds[0] });
-  const D = first.domainBits ?? k;
-  const domainMask = 2 ** D;
+  const first = isRandom ? randomPermutation(Math.log2(n)) : make({ device: cpuDevice, n, seed: seeds[0] });
+  const ownDomain = first.domain ?? n;
+  /* the range tested: f's domain if a power of two, else [0, n) by cycle walking */
+  const whole = Number.isInteger(Math.log2(ownDomain));
+  const size = whole ? ownDomain : n;
+  const evaluate = (f) => (whole ? (x) => f.bijectionJS(x) : (x) => f.walkJS(x));
+  const D = Math.ceil(Math.log2(size));
   const inputCounts = new Float64Array(D * D);
+  const inputTrials = new Float64Array(D);
   const keyCounts = new Float64Array(32 * D);
   const perSeed = Math.ceil(samples / seedCount);
   const r = new Uint32Array(1);
   for (let s = 0; s < seedCount; s++) {
-    const f = s === 0 ? first : isRandom ? randomPermutation(D) : make({ device: cpuDevice, n, seed: seeds[s] });
+    const f = evaluate(
+      s === 0 ? first : isRandom ? randomPermutation(D) : make({ device: cpuDevice, n, seed: seeds[s] }),
+    );
     const flipped = isRandom
       ? []
-      : Array.from({ length: 32 }, (_, b) => make({ device: cpuDevice, n, seed: (seeds[s] ^ (1 << b)) >>> 0 }));
+      : Array.from({ length: 32 }, (_, b) =>
+          evaluate(make({ device: cpuDevice, n, seed: (seeds[s] ^ (1 << b)) >>> 0 })),
+        );
     for (let t = 0; t < perSeed; t++) {
-      const x = Math.floor((randomFillSync(r)[0] / 2 ** 32) * domainMask);
-      const y = f.bijectionJS(x);
+      const x = Math.floor((randomFillSync(r)[0] / 2 ** 32) * size);
+      const y = f(x);
       for (let i = 0; i < D; i++) {
-        const d = y ^ f.bijectionJS((x ^ (1 << i)) >>> 0);
+        const x2 = (x ^ (1 << i)) >>> 0;
+        if (x2 >= size) continue;
+        inputTrials[i]++;
+        const d = y ^ f(x2);
         for (let j = 0; j < D; j++) inputCounts[i * D + j] += (d >>> j) & 1;
       }
       for (let b = 0; b < flipped.length; b++) {
-        const d = y ^ flipped[b].bijectionJS(x);
+        const d = y ^ flipped[b](x);
         for (let j = 0; j < D; j++) keyCounts[b * D + j] += (d >>> j) & 1;
       }
     }
   }
-  const N = perSeed * seedCount;
-  /* the noise an ideal permutation would show: sampling (1/N), plus each
+  /* the chance that two values below size differ in bit j: independent, and distinct */
+  const differ = Array.from({ length: D }, (_, j) => {
+    const period = 2 ** (j + 1);
+    const ones = Math.floor(size / period) * 2 ** j + Math.max(0, (size % period) - 2 ** j);
+    return 2 * (ones / size) * (1 - ones / size);
+  });
+  /* the noise an ideal permutation would show: sampling (1/trials), plus each
    * seed's permutation's own deviation from ideal, which a small domain makes
-   * visible (2^(D-1) disjoint input pairs per seed, 2^D outputs per key pair) */
-  const summarize = (counts, ideal, domainTerm) => {
-    if (!counts) return null;
-    const sd = Math.sqrt(ideal * (1 - ideal) * (1 / N + domainTerm));
+   * visible (size/2 disjoint input pairs per seed, size outputs per key pair) */
+  const summarize = (counts, trials, ideal, domainTerm) => {
     let sumSq = 0,
-      maxZ = 0;
-    for (const c of counts) {
-      const dev = c / N - ideal;
-      sumSq += dev * dev;
-      maxZ = Math.max(maxZ, Math.abs(dev) / sd);
-    }
-    return { ratio: Math.sqrt(sumSq / counts.length) / sd, maxZ };
+      maxZ = 0,
+      cells = 0;
+    counts.forEach((c, at) => {
+      const N = trials(Math.floor(at / D)),
+        p = ideal(at % D);
+      if (N * p < 100) return; /* a bit that is almost never set, or a flip that almost never fits */
+      const z = (c / N - p) / Math.sqrt(p * (1 - p) * (1 / N + domainTerm));
+      sumSq += z * z;
+      maxZ = Math.max(maxZ, Math.abs(z));
+      cells++;
+    });
+    return { ratio: Math.sqrt(sumSq / cells), maxZ };
   };
   return {
-    D,
-    input: summarize(inputCounts, 2 ** (D - 1) / (2 ** D - 1), 1 / (seedCount * 2 ** (D - 1))),
-    key: isRandom ? null : summarize(keyCounts, 0.5, 1 / (seedCount * 2 ** D)),
+    size,
+    input: summarize(
+      inputCounts,
+      (i) => inputTrials[i],
+      (j) => (differ[j] * size) / (size - 1),
+      2 / (seedCount * size),
+    ),
+    key: isRandom
+      ? null
+      : summarize(
+          keyCounts,
+          () => perSeed * seedCount,
+          (j) => differ[j],
+          1 / (seedCount * size),
+        ),
   };
 }
 
 if (mode === "bias") {
-  const names = (positional[1] ?? "random,feistel4,feistel8,feistel24,feistel4u,feistel8u,kensler,mitchell").split(",");
-  const logSizes = (positional[2] ?? "16,20,24").split(",").map(Number);
+  const names = (positional[1] ?? "random,feistel4,feistel8,feistel24,kensler,mitchell").split(",");
+  const sizes = parseSizes(positional[2] ?? "16,20,24");
   const samples = Number(option("samples") ?? 2 ** 18);
   const seedCount = Number(option("seeds") ?? 8);
   console.log(
     `avalanche bias over ${samples} inputs and ${seedCount} seeds: bias/noise (1.0 is ideal), max |z| in brackets`,
   );
-  console.log(`${"".padEnd(12)}${logSizes.map((k) => `2^${k}`.padEnd(40)).join("")}`);
-  console.log(`${"".padEnd(12)}${logSizes.map(() => "input bits          key bits            ".padEnd(40)).join("")}`);
+  console.log(`${"".padEnd(12)}${sizes.map((n) => sizeName(n).padEnd(40)).join("")}`);
+  console.log(`${"".padEnd(12)}${sizes.map(() => "input bits          key bits            ".padEnd(40)).join("")}`);
   const fmt = (s) => (s ? `${s.ratio.toFixed(2)} [${s.maxZ.toFixed(1)}]` : "").padEnd(20);
   const notes = [];
   for (const name of names) {
     const make = name === "random" ? "random" : pickBijections(name)[0][1];
     let line = name.padEnd(12);
-    for (const k of logSizes) {
-      if (name === "random" && k > 24) {
+    for (const n of sizes) {
+      if (name === "random" && !(n <= 2 ** 24 && Number.isInteger(Math.log2(n)))) {
         line += "".padEnd(40);
         continue;
       }
-      const result = bias(make, k, samples, seedCount);
+      const result = bias(make, n, samples, seedCount);
       line += fmt(result.input) + fmt(result.key);
-      if (result.D !== k) notes.push(`${name} at 2^${k} works on ${result.D} bits`);
+      if (result.size !== n) notes.push(`${name} at ${sizeName(n)} is tested on its domain, ${result.size}`);
     }
     console.log(line);
   }
@@ -167,30 +218,93 @@ if (mode === "bias") {
   process.exit(0);
 }
 
+/* ---------------------------------------------------------------- small */
+
+/** is the permutation odd? n minus its number of cycles, mod 2 */
+function isOdd(perm) {
+  const seen = new Uint8Array(perm.length);
+  let odd = perm.length & 1;
+  for (let i = 0; i < perm.length; i++) {
+    if (seen[i]) continue;
+    odd ^= 1;
+    for (let j = i; !seen[j]; j = perm[j]) seen[j] = 1;
+  }
+  return odd;
+}
+
+/** z scores { pos, perm, odd } of maker's permutations of [0, n) over seedCount seeds */
+function smallUniformity(make, n, seedCount) {
+  const zScore = (counts, outcomes, expected, df, scale = 1) => {
+    let chi = (outcomes - counts.length) * expected; /* outcomes never seen */
+    for (const c of counts) chi += (c - expected) ** 2 / expected;
+    return (chi * scale - df) / Math.sqrt(2 * df);
+  };
+  const pos = new Uint32Array(n * n);
+  const perms = new Map();
+  let odd = 0;
+  for (let s = 0; s < seedCount; s++) {
+    const out = make({ device: cpuDevice, n, seed: randomU32() }).reference();
+    for (let i = 0; i < n; i++) pos[i * n + out[i]]++;
+    odd += isOdd(out);
+    if (n <= 7) perms.set(out.join(), (perms.get(out.join()) ?? 0) + 1);
+  }
+  let factorial = 1;
+  for (let i = 2; i <= n; i++) factorial *= i;
+  return {
+    /* rows and columns both sum to seedCount, which shrinks the cells' variance by (n - 1) / n */
+    pos: zScore(pos, n * n, seedCount / n, (n - 1) ** 2, (n - 1) / n),
+    perm: n <= 7 ? zScore([...perms.values()], factorial, seedCount / factorial, factorial - 1) : null,
+    odd: (odd - seedCount / 2) / Math.sqrt(seedCount / 4),
+  };
+}
+
+if (mode === "small") {
+  const chosen = pickBijections(positional[1] ?? "feistel8,feistel8s,feistel24,mitchell,mitchellscan");
+  const sizes = (positional[2] ?? "2,3,4,5,6,7,8,20,100,256").split(",").map(Number);
+  const seedCount = Number(option("seeds") ?? 60000);
+  console.log(`uniformity at small n over ${seedCount} seeds: z scores, pos / perm / odd`);
+  console.log(`${"".padEnd(14)}${sizes.map((n) => `n=${n}`.padStart(21)).join("")}`);
+  for (const [name, make] of chosen) {
+    const cells = sizes.map((n) => {
+      const { pos, perm, odd } = smallUniformity(make, n, seedCount);
+      return `${pos.toFixed(1)} / ${perm === null ? "-" : perm.toFixed(1)} / ${odd.toFixed(1)}`.padStart(21);
+    });
+    console.log(name.padEnd(14) + cells.join(""));
+  }
+  process.exit(0);
+}
+
 /* ---------------------------------------------------------------- practrand */
 
 if (mode === "practrand") {
   const name = positional[1];
-  const k = Number(positional[2]);
-  if (!bijections[name] || !(k >= 1 && k <= 30)) {
+  const n = positional[2] ? parseSizes(positional[2])[0] : 0;
+  if (!bijections[name] || !(n >= 2 && n <= 2 ** 30)) {
     console.error(
-      "usage: node misc/bijection_quality.mjs practrand <bijection> <log2 n> [--sequential-seeds] [--reverse-input] [--rotate=r]",
+      "usage: node misc/bijection_quality.mjs practrand <bijection> <size> [--sequential-seeds] [--reverse-input] [--rotate=r]",
     );
     process.exit(1);
   }
   const sequential = process.argv.includes("--sequential-seeds");
   const reverseInput = process.argv.includes("--reverse-input");
+  const k = Math.ceil(Math.log2(n)); /* bits of an index */
   const rotate = Number(option("rotate") ?? 0) % k;
-  const n = 2 ** k;
   /* stream position -> input (bit-reversed), and output -> the value ranked (rotated) */
-  const order = reverseInput
-    ? Uint32Array.from({ length: n }, (_, i) => {
-        let r = 0;
-        for (let b = 0; b < k; b++) r |= ((i >>> b) & 1) << (k - 1 - b);
-        return r >>> 0;
-      })
-    : null;
-  const rotl = (x) => (((x << rotate) | (x >>> (k - rotate))) & (n - 1)) >>> 0;
+  let order = null;
+  if (reverseInput) {
+    order = new Uint32Array(n);
+    for (let i = 0, at = 0; i < 2 ** k; i++) {
+      let r = 0;
+      for (let b = 0; b < k; b++) r |= ((i >>> b) & 1) << (k - 1 - b);
+      if (r >>> 0 < n) order[at++] = r;
+    }
+  }
+  const rotateOnce = (x) => (((x << rotate) | (x >>> (k - rotate))) & (2 ** k - 1)) >>> 0;
+  const rotl = (x) => {
+    do x = rotateOnce(x);
+    while (x >= n); /* cycle walking, if n is not a power of two */
+    return x;
+  };
   const { createNodeDevice } = await import("./node_device.mjs");
   const { adapter, device } = await createNodeDevice();
   const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
@@ -234,5 +348,5 @@ if (mode === "practrand") {
   process.exit(0);
 }
 
-console.error("usage: node misc/bijection_quality.mjs bias|practrand ...   (see the comment at the top)");
+console.error("usage: node misc/bijection_quality.mjs bias|small|practrand ...   (see the comment at the top)");
 process.exit(1);
