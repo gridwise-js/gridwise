@@ -38,10 +38,10 @@
  *            different orders.
  *
  * "auto", the default except for MitchellPerm, walks when the domain is at
- * most 1.01n (or n >= 2^30) and scans otherwise. On power-of-two domains with
- * 8 Feistel rounds, walking is 1.1x (M5 Pro) and 1.5x (V100) scan's speed at
- * 2^24, and scan is 2.2-2.5x walking's at 2^24 + 1. (For a bijection as cheap
- * as KenslerPerm's, walking can win there too, as on a V100.)
+ * most 1.01n (or n >= 2^30) and scans otherwise. On a power-of-two
+ * domain (MitchellPerm), walking is 1.1x (M5 Pro) and 1.2x (V100) scan's speed
+ * at 2^24, and scan is 2.8x and 2.4x walking's at 2^24 + 1. (For a bijection as
+ * cheap as KenslerPerm's, walking can win there too, as on a V100.)
  *
  * Fairness: a keyed bijection reaches at most 2^(key bits) of the n!
  * permutations, so none of these is uniform; their quality rests on f being
