@@ -81,6 +81,9 @@ const WORKGROUP_SIZE = 256;
 const WALK_MAX_DOMAIN = 1.01; /* "auto" walks on domains up to this many times n */
 const SCAN_MAX_N = 2 ** 30; /* scan mode: a count and two flags share 32 bits */
 const bitWidth = (x) => (x === 0 ? 0 : 32 - Math.clz32(x));
+/** round keys as UniformStruct fields: key0, key1, ... */
+const keyFields = (rounds) => Object.fromEntries(Array.from({ length: rounds }, (_, r) => [`key${r}`, "u32"]));
+const keyValues = (keys) => Object.fromEntries(Array.from(keys, (key, r) => [`key${r}`, key]));
 const isPowerOfTwo = (x) => bitWidth(x) !== bitWidth(x - 1);
 const VALUE_WORDS = {
   u32: 1,
@@ -97,7 +100,7 @@ const VALUE_WORDS = {
 /** Base class: a subclass supplies the bijection (WGSL fn bijection(x) and a
  * bit-exact JS bijectionJS(x)), its round keys and its parameters. The
  * parameters struct must start with n; WGSL sees it as `bp` and the keys as
- * `roundKeys: array<u32>`. */
+ * `roundKeys: array<u32>`, or with keysInParameters as bp.key0, bp.key1, ... */
 export class BijectionPerm extends BasePrimitive {
   constructor(args) {
     super(args);
@@ -223,11 +226,18 @@ export class BijectionPerm extends BasePrimitive {
     return problems.length ? "\n" + problems.join("\n") : "";
   };
 
+  /** true: the round keys are fields of `parameters` (see keyFields), not a
+   * storage buffer. A shader that runs a fixed number of rounds can then name
+   * each key, with no array index for WebGPU to bounds-check */
+  get keysInParameters() {
+    return false;
+  }
+
   /** buffer declarations every kernel shares */
   get commonBuffers() {
     const { params } = this.parameters;
     return [
-      { name: "roundKeys", access: "read", type: "array<u32>" },
+      ...(this.keysInParameters ? [] : [{ name: "roundKeys", access: "read", type: "array<u32>" }]),
       { name: "bp", buffer: "bijectionParams", uniform: params },
     ];
   }
@@ -269,12 +279,16 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
     const keys = this.roundKeys;
     return [
       params.allocate("bijectionParams", values),
-      new AllocateBuffer({
-        label: "roundKeys",
-        size: Math.max(16, keys.byteLength),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        populateWith: keys,
-      }),
+      ...(this.keysInParameters
+        ? []
+        : [
+            new AllocateBuffer({
+              label: "roundKeys",
+              size: Math.max(16, keys.byteLength),
+              usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+              populateWith: keys,
+            }),
+          ]),
     ];
   }
 
@@ -465,12 +479,12 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
  * reduces that to the other half's size */
 const FEISTEL_ROUND_FUNCTIONS = {
   triple32: {
-    wgsl: (half, key) => `pm_t32(${half} ^ roundKeys[${key}])`,
+    wgsl: (half, key) => `pm_t32(${half} ^ ${key})`,
     js: (half, key) => pmT32JS((half ^ key) >>> 0) >>> 0,
     lowBitsMixed: true,
   },
   mulshift: {
-    wgsl: (half, key) => `((${half} ^ roundKeys[${key}]) * 0x9e3779b1u)`,
+    wgsl: (half, key) => `((${half} ^ ${key}) * 0x9e3779b1u)`,
     js: (half, key) => Math.imul((half ^ key) >>> 0, 0x9e3779b1) >>> 0,
     lowBitsMixed: false /* use its high bits */,
   },
@@ -526,9 +540,9 @@ export class FeistelPerm extends BijectionPerm {
     this.lSize = Math.ceil(Math.max(256, this.n) / 2 ** this.rBits);
     this.params = new UniformStruct("FeistelParams", {
       n: "u32",
-      rounds: "u32",
       lSize: "u32",
       rBits: "u32",
+      ...keyFields(this.rounds),
     });
     this.config = {
       roundFunction: this.roundFunction,
@@ -546,11 +560,14 @@ export class FeistelPerm extends BijectionPerm {
     return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x6a09e667)));
   }
   get parameters() {
-    const { n, rounds, lSize, rBits } = this;
+    const { n, lSize, rBits } = this;
     return {
       params: this.params,
-      values: { n, rounds, lSize, rBits },
+      values: { n, lSize, rBits, ...keyValues(this.roundKeys) },
     };
+  }
+  get keysInParameters() {
+    return true;
   }
   /** lSize is a power of two and F's low bits are good: L can be masked */
   get masksL() {
@@ -565,6 +582,8 @@ export class FeistelPerm extends BijectionPerm {
           `L += reduceTo(${F.wgsl("R", key)}, bp.lSize); L = min(L, L - bp.lSize);`;
     const updateR = (key) =>
       `R = (R + ${F.lowBitsMixed ? F.wgsl("L", key) : `(${F.wgsl("L", key)} >> (32u - bp.rBits))`}) & rMask;`;
+    /* unrolled: no loop, and no round tests which half it updates */
+    const rounds = Array.from({ length: this.rounds }, (_, r) => `  ${(r % 2 ? updateR : updateL)(`bp.key${r}`)}`);
     return /* wgsl */ `
 ${randomBitsWGSL(null)}
 ${REDUCE_WGSL}
@@ -572,15 +591,7 @@ fn bijection(x: u32) -> u32 {
   let rMask = (1u << bp.rBits) - 1u;
   var L = x >> bp.rBits;
   var R = x & rMask;
-  /* two rounds per iteration, so no round tests which half it updates */
-  var r = 0u;
-  for (; r + 1u < bp.rounds; r += 2u) {
-    ${updateL("r")}
-    ${updateR("r + 1u")}
-  }
-  if (r < bp.rounds) { /* an odd number of rounds */
-    ${updateL("r")}
-  }
+${rounds.join("\n")}
   return (L << bp.rBits) | R;
 }`;
   }
@@ -790,7 +801,7 @@ export class MitchellPerm extends BijectionPerm {
       n: "u32",
       rBits: "u32",
       lBits: "u32",
-      rounds: "u32",
+      ...keyFields(this.rounds),
     });
     this.config = {
       mode: this.mode,
@@ -804,30 +815,38 @@ export class MitchellPerm extends BijectionPerm {
     return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x510e527f)));
   }
   get parameters() {
-    const { n, rBits, lBits, rounds } = this;
+    const { n, rBits, lBits } = this;
     return {
       params: this.params,
-      values: { n, rBits, lBits, rounds },
+      values: { n, rBits, lBits, ...keyValues(this.roundKeys) },
     };
   }
+  get keysInParameters() {
+    return true;
+  }
   bijectionWGSL() {
+    /* unrolled, as Thrust's compiler does */
+    const rounds = Array.from(
+      { length: this.rounds },
+      (_, r) => /* wgsl */ `  {
+    /* product = 0xD2B74407B1CE6E93 * L mod 2^64, as (hi, lo) 32-bit words */
+    let lo = 0xB1CE6E93u * L;
+    let hi = philox_mulhi(0xB1CE6E93u, L) + 0xD2B74407u * L;
+    let lPrime = (hi ^ bp.key${r}) ^ R;
+    R = ((lo << shift) | (R >> bp.lBits)) & rMask;
+    L = lPrime & lMask;
+  }`,
+    );
     return /* wgsl */ `
 ${MULHI_WGSL}
 /* Thrust's feistel_bijection::operator() */
 fn bijection(x: u32) -> u32 {
   let rMask = (1u << bp.rBits) - 1u;
   let lMask = (1u << bp.lBits) - 1u;
+  let shift = bp.rBits - bp.lBits;
   var L = x >> bp.rBits;
   var R = x & rMask;
-  for (var i = 0u; i < bp.rounds; i++) {
-    /* product = 0xD2B74407B1CE6E93 * L mod 2^64, as (hi, lo) 32-bit words */
-    let lo = 0xB1CE6E93u * L;
-    let hi = philox_mulhi(0xB1CE6E93u, L) + 0xD2B74407u * L;
-    let lPrime = (hi ^ roundKeys[i]) ^ R;
-    let rPrime = (lo << (bp.rBits - bp.lBits)) | (R >> bp.lBits);
-    L = lPrime & lMask;
-    R = rPrime & rMask;
-  }
+${rounds.join("\n")}
   return (L << bp.rBits) | R;
 }`;
   }
