@@ -101,12 +101,12 @@ G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027,
 
 | | M5 Pro, 2^24 | M5 Pro, 2^24 + 1 | V100, 2^24 | V100, 2^24 + 1 |
 |---|---|---|---|---|
-| `FeistelPerm`, 8 rounds, walk | **18.7** | 3.27 | **42.2** | 7.19 |
-| `FeistelPerm`, 8 rounds, scan | 16.4 | **8.30** | 30.0 | **16.5** |
+| `FeistelPerm`, 8 rounds, walk | **18.7** | 3.27 | **50.1** | 8.64 |
+| `FeistelPerm`, 8 rounds, scan | 16.4 | **8.30** | 33.3 | **18.7** |
 | `MitchellPerm` (24 rounds), walk | 6.80 | 1.12 | 14.5 | 2.38 |
 | `MitchellPerm` (24 rounds), scan | 6.41 | 3.24 | 11.7 | 6.27 |
 
-- **The shader alternates halves instead of swapping them.** Each loop iteration runs two rounds, one updating the left half and one the right, so no round tests which half is its own. On the M5 Pro that made walking 1.38× and scanning 1.34× as fast at 2^24. The V100's `FeistelPerm` rows were measured before this change.
+- **The shader alternates halves instead of swapping them.** Each loop iteration runs two rounds, one updating the left half and one the right, so no round tests which half is its own. At 2^24 that made walking 1.38× and scanning 1.34× as fast on the M5 Pro, and 1.19× and 1.11× on the V100.
 - **Walking is about 6× slower just above a power of two,** though the domain only doubles, because a subgroup waits for its longest walk. Scan costs about what the domain says: 1.8 to 2.0× slower.
 - **A two-pass scan is half as fast.** An earlier version counted, ran `DLDFScan`, and evaluated `f` again to write. One pass is 1.8 to 2.1× its speed at 2^24 + 1.
 - **For a very cheap bijection, walking can win everywhere.** On the V100, `KenslerPerm` walks at 43.6 at 2^24 + 1 and scanned at 36.8 (with tiles of 2,048 indices), so pass `mode: "walk"` there.
