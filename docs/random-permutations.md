@@ -64,18 +64,17 @@ const thrust = new MitchellPerm({ device, n, seed, gather: true });
 await thrust.execute({ inputBuffer, outputBuffer });       // n vec2u values each
 ```
 
-- **`FeistelPerm`**: a Feistel network with a `triple32` (default) or one-multiply `mulshift` round function. Options: `rounds` (default 24), `roundFunction`, and `halves`:
-  - `"unbalanced"` (default): the bit width b of n − 1 is split into floor(b/2) and ceil(b/2) bits, as Mitchell et al. do, so the domain is the next power of two, under 2n. Rounds alternate: even rounds update the left half from the right, odd rounds the right from the left, each round function cut to the width of the half it updates.
-  - `"balanced"`: two halves of ceil(b/2) bits. For even b this is the same permutation (after an even number of rounds). For odd b the domain is twice as large, up to 4n, at the same cost per evaluation, so there is little reason to choose it.
-
-  The domain is never under 8 bits, for either form and as in Thrust: below that, 8 rounds are visibly non-uniform. So for n up to 128 the domain is 256.
+- **`FeistelPerm`**: a Feistel network with a `triple32` (default) or one-multiply `mulshift` round function. Options: `rounds` (default 24; 8 are enough, see below) and `roundFunction`. Three choices matter:
+  - **The domain is fitted to `n`.** An index splits into a left half of `lSize` values and a right half of 2^`rBits`, about √n each, with `lSize` just enough to cover `n`. So the domain is at most about n + √n, and cycle walking almost never takes a second step. This is Black and Rogaway's a × b construction ("Ciphers with Arbitrary Finite Domains", CT-RSA 2002) with one half kept a power of two, so that splitting an index needs no division.
+  - **Rounds add instead of XORing.** Even rounds add a hash of the right half to the left, mod `lSize`; odd rounds the reverse, mod 2^`rBits`. With XOR, a Feistel network on a power-of-two domain can only give even permutations, half of them, as [Thrust's does](https://github.com/NVIDIA/cccl/issues/12970). With addition, odd and even are equally likely.
+  - **The domain is at least 256,** as in Thrust. On a domain of 8, 8 rounds were visibly non-uniform.
 - **`KenslerPerm`**: Andrew Kensler's `permute()` ("Correlated Multi-Jittered Sampling", Pixar Technical Memo 13-01, 2013), as in camel-cdr's [`kensler.c`](https://github.com/camel-cdr/cauldron/blob/main/tools/random/permute/README.md). It is one invertible hash of the low b bits, keyed by the 32-bit seed: XORs with seed bits, multiplies by odd constants, and `x ^= (x & mask) >> s`, about 6 multiplies in all. Its domain is the next power of two, under 2n. camel-cdr measured its avalanche bias as ideal only from 2^23 to 2^25 (and Kensler warned of degradation past 2^27).
 - **`SwapOrNotPerm`**: Hoang, Morris and Rogaway's swap-or-not cipher ("An Enciphering Scheme Based on a Card Shuffle", CRYPTO 2012). It works directly on `[0, n)`. Option: `rounds` (default `6 ceil(log2 n)`).
 - **`MitchellPerm`**: Mitchell, Stokes, Frank and Holmes ("Bandwidth-Optimal Random Shuffling for GPUs", ACM TOPC 2022), ported from NVIDIA Thrust's `thrust::shuffle`. It gives the same output as Thrust, bit for bit, for the same round keys.
   - `mode: "scan"` (default) is Thrust's output, bit for bit, computed the way Thrust does: one pass that evaluates `f` on its power-of-two domain and compacts the values below `n` in index order.
   - `mode: "walk"` uses cycle walking in one kernel instead.
 
-When `f`'s domain is larger than `n`, every one of these restricts it to `[0, n)` in one of two ways, chosen by `mode`, each in one kernel. The default, `"auto"` (except for `MitchellPerm`, whose default is `"scan"`, Thrust's output), walks when the domain is exactly `n` (or `n` is at least 2^30) and scans otherwise.
+When `f`'s domain is larger than `n`, every one of these restricts it to `[0, n)` in one of two ways, chosen by `mode`, each in one kernel. The default, `"auto"` (except for `MitchellPerm`, whose default is `"scan"`, Thrust's output), walks when the domain is at most 1.01n (or `n` is at least 2^30) and scans otherwise. So `FeistelPerm` walks except at small `n`, and scan matters for the bijections whose domain is a power of two.
 
 - **`"walk"`**: cycle walking, in one kernel. Apply `f` until the value is below `n`; this always ends, because `i`'s cycle contains `i`. With a domain under 2n the average walk is under 2 evaluations, but each invocation walks a different distance and a subgroup waits for its longest walk, so just above a power of two this costs several times more than at a power of two.
 - **`"scan"`**: Thrust's compaction, for any of the bijections, for `n` under 2^30. Every invocation does the same work, and `f` is evaluated once per domain index. The output is a different permutation from walk's: the same `f` restricted to `[0, n)`, in a different order.
@@ -99,19 +98,20 @@ A new keyed bijection is a subclass of `BijectionPerm` that supplies four things
 
 ### How fast are they?
 
-G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027, with the default halves. Bold is what `"auto"` chooses:
+G elements/s on an Apple M5 Pro (20 GPU cores) and an NVIDIA V100, January 2027. Bold is the faster mode:
 
 | | M5 Pro, 2^24 | M5 Pro, 2^24 + 1 | V100, 2^24 | V100, 2^24 + 1 |
 |---|---|---|---|---|
-| `FeistelPerm`, 8 rounds, walk | **18.7** | 3.27 | **50.1** | 8.64 |
-| `FeistelPerm`, 8 rounds, scan | 16.4 | **8.30** | 33.3 | **18.7** |
-| `MitchellPerm` (24 rounds), walk | 6.80 | 1.12 | 14.5 | 2.38 |
-| `MitchellPerm` (24 rounds), scan | 6.41 | 3.24 | 11.7 | 6.27 |
+| `FeistelPerm`, 8 rounds, walk | **18.7** | **17.4** | **50.8** | **43.4** |
+| `FeistelPerm`, 8 rounds, scan | 16.4 | 15.5 | 33.2 | 30.2 |
+| `MitchellPerm` (24 rounds), walk | **7.02** | 1.12 | **14.5** | 2.38 |
+| `MitchellPerm` (24 rounds), scan | 6.05 | **3.24** | 11.7 | **6.27** |
 
-- **The shader alternates halves instead of swapping them.** Each loop iteration runs two rounds, one updating the left half and one the right, so no round tests which half is its own. At 2^24 that made walking 1.38× and scanning 1.34× as fast on the M5 Pro, and 1.19× and 1.11× on the V100.
-- **Walking is about 6× slower just above a power of two,** though the domain only doubles, because a subgroup waits for its longest walk. Scan costs about what the domain says: 1.8 to 2.0× slower.
-- **A two-pass scan is half as fast.** An earlier version counted, ran `DLDFScan`, and evaluated `f` again to write. One pass is 1.8 to 2.1× its speed at 2^24 + 1.
-- **For a very cheap bijection, walking can win everywhere.** On the V100, `KenslerPerm` walks at 43.6 at 2^24 + 1 and scanned at 36.8 (with tiles of 2,048 indices), so pass `mode: "walk"` there.
+- **Fitting the domain beats compacting a larger one.** An earlier `FeistelPerm` worked on the next power of two, as Mitchell et al. do. At 2^24 + 1, with the same round loop, it ran at 8.3 (M5 Pro) and 18.7 (V100) with scan. Sizes that are not powers of two now cost 7% (M5 Pro) and 15% (V100) more than 2^24, for the modular addition.
+- **Each loop iteration runs two rounds,** one per half, so no round tests which half is its own. Against testing every round, that made walking 1.38× as fast on the M5 Pro and 1.19× on the V100 at 2^24.
+- **On a power-of-two domain, walking is about 6× slower just above a power of two,** though the domain only doubles, because a subgroup waits for its longest walk. Scan costs about what the domain says: 1.9× slower.
+- **A two-pass scan is half as fast.** An earlier version counted, ran `DLDFScan`, and evaluated `f` again to write.
+- **For a very cheap bijection, walking can win anyway.** On the V100, `KenslerPerm` walks at 43.6 at 2^24 + 1 and scanned at 36.8 (with tiles of 2,048 indices), so pass `mode: "walk"` there.
 
 `misc/benchmark_bijections.mjs` measures these and checks every output.
 
