@@ -583,22 +583,25 @@ export class FeistelPerm extends BijectionPerm {
   }
   bijectionWGSL() {
     const F = FEISTEL_ROUND_FUNCTIONS[this.roundFunction];
-    /* half ^= hash, cut to the half's power-of-two size */
-    const xorHash = (half, hash, bits) =>
-      `${half} ^= ${F.highBits ? `${hash} >> (32u - ${bits})` : `${hash} & ((1u << ${bits}) - 1u)`};`;
+    /* half ^= hash, cut to the half's power-of-two size by lCut or rCut: a
+     * mask or a shift, computed once, before the loop */
+    const cut = (bits) => (F.highBits ? `32u - ${bits}` : `(1u << ${bits}) - 1u`);
+    const xorHash = (half, hash, by) => `${half} ^= ${hash} ${F.highBits ? ">>" : "&"} ${by};`;
     const updateL = (key) => {
       const hash = F.wgsl("R", key);
       return isPowerOfTwo(this.lSize)
-        ? xorHash("L", hash, "lBits")
+        ? xorHash("L", hash, "lCut")
         : /* L = (L + hash) mod lSize; L - lSize wraps to a large value when L < lSize */
           `L += reduceTo(${hash}, bp.lSize); L = min(L, L - bp.lSize);`;
     };
-    const updateR = (key) => xorHash("R", F.wgsl("L", key), "bp.rBits");
+    const updateR = (key) => xorHash("R", F.wgsl("L", key), "rCut");
     return /* wgsl */ `
 ${randomBitsWGSL(null)}
 ${REDUCE_WGSL}
 fn bijection(x: u32) -> u32 {
   let lBits = countTrailingZeros(bp.lSize); /* used if lSize is a power of two */
+  let lCut = ${cut("lBits")};
+  let rCut = ${cut("bp.rBits")};
   var L = x >> bp.rBits;
   var R = x & ((1u << bp.rBits) - 1u);
   /* two rounds per iteration, so no round tests which half it updates */
