@@ -5,14 +5,13 @@
  *
  *   node misc/bijection_quality.mjs bias [bijections] [sizes] [--samples=N] [--seeds=S]
  *   node misc/bijection_quality.mjs bias feistel4,feistel8,kensler 16,20,24
- *   node misc/bijection_quality.mjs bias feistel8f 16+1,20+12345
+ *   node misc/bijection_quality.mjs bias feistel8 16+1,20+12345
  *
  * Sizes are log2 n, or k+m for 2^k + m. Test a bijection whose domain follows
- * n (FeistelPerm's fitted halves) at sizes that are not powers of two: at 2^k
- * it is the unbalanced one.
+ * n (FeistelPerm) at sizes that are not powers of two as well: the arithmetic
+ * differs there.
  *
- * For each bijection f, on its own domain if that is a power of two (balanced
- * Feistel rounds an odd k up to D = k + 1 bits), else restricted to [0, n) by
+ * For each bijection f, on its own domain if that is a power of two, else restricted to [0, n) by
  * cycle walking, over N random inputs x spread over S seeds:
  *
  *   input bits  P(bit j of f(x) changes when bit i of x is flipped), all i, j < D
@@ -41,7 +40,7 @@
  * ---- small: uniformity at tiny n (CPU, JS mirrors) ----
  *
  *   node misc/bijection_quality.mjs small [bijections] [sizes] [--seeds=S]
- *   node misc/bijection_quality.mjs small feistel8u,feistel8us 3,4,5,6,7,8
+ *   node misc/bijection_quality.mjs small feistel8,feistel8s 3,4,5,6,7,8
  *
  * For tiny n every outcome can be counted. Over S seeds, chi-squared tests of
  * where each index lands (pos) and, for n <= 7, of which of the n!
@@ -190,7 +189,7 @@ function bias(make, n, samples, seedCount) {
 }
 
 if (mode === "bias") {
-  const names = (positional[1] ?? "random,feistel4,feistel8,feistel24,feistel4u,feistel8u,kensler,mitchell").split(",");
+  const names = (positional[1] ?? "random,feistel4,feistel8,feistel24,kensler,mitchell").split(",");
   const sizes = parseSizes(positional[2] ?? "16,20,24");
   const samples = Number(option("samples") ?? 2 ** 18);
   const seedCount = Number(option("seeds") ?? 8);
@@ -260,7 +259,7 @@ function smallUniformity(make, n, seedCount) {
 }
 
 if (mode === "small") {
-  const chosen = pickBijections(positional[1] ?? "feistel8f,feistel8fs,feistel24f,mitchell,mitchellscan");
+  const chosen = pickBijections(positional[1] ?? "feistel8,feistel8s,feistel24,mitchell,mitchellscan");
   const sizes = (positional[2] ?? "2,3,4,5,6,7,8,20,100,256").split(",").map(Number);
   const seedCount = Number(option("seeds") ?? 60000);
   console.log(`uniformity at small n over ${seedCount} seeds: z scores, pos / perm / odd`);

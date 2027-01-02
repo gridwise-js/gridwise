@@ -431,10 +431,10 @@ export class BijectionPerm extends BasePrimitive {
   validate(args?: { outputBuffer?: Uint32Array; inputBuffer?: Uint32Array }): string;
 }
 
-/** Feistel network; halves sets its domain: fitted (default, about n + sqrt(n)), unbalanced (under 2n), balanced (up to 4n) */
+/** Feistel network on a domain fitted to n: about n + sqrt(n) values */
 export class FeistelPerm extends BijectionPerm {
   constructor(
-    args: BijectionPermOptions & { rounds?: number; roundFunction?: "triple32" | "mulshift"; halves?: "fitted" | "unbalanced" | "balanced" }
+    args: BijectionPermOptions & { rounds?: number; roundFunction?: "triple32" | "mulshift" }
   );
 }
 

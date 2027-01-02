@@ -462,17 +462,17 @@ fn main(builtinsUniform: BuiltinsUniform, builtinsNonuniform: BuiltinsNonuniform
 /* ================================================================ Feistel */
 
 /* A round function hashes one half and a round key to 32 bits; the caller
- * reduces that to the other half's size. wgsl(src, key) is its WGSL. */
+ * reduces that to the other half's size */
 const FEISTEL_ROUND_FUNCTIONS = {
   triple32: {
-    wgsl: (src, key) => `pm_t32(${src} ^ roundKeys[${key}])`,
-    js: (src, key) => pmT32JS((src ^ key) >>> 0) >>> 0,
-    highBits: false /* a power-of-two half takes the hash's low bits */,
+    wgsl: (half, key) => `pm_t32(${half} ^ roundKeys[${key}])`,
+    js: (half, key) => pmT32JS((half ^ key) >>> 0) >>> 0,
+    lowBitsMixed: true,
   },
   mulshift: {
-    wgsl: (src, key) => `((${src} ^ roundKeys[${key}]) * 0x9e3779b1u)`,
-    js: (src, key) => Math.imul((src ^ key) >>> 0, 0x9e3779b1) >>> 0,
-    highBits: true /* only its high bits are mixed */,
+    wgsl: (half, key) => `((${half} ^ roundKeys[${key}]) * 0x9e3779b1u)`,
+    js: (half, key) => Math.imul((half ^ key) >>> 0, 0x9e3779b1) >>> 0,
+    lowBitsMixed: false /* use its high bits */,
   },
 };
 
@@ -484,32 +484,28 @@ fn reduceTo(h: u32, m: u32) -> u32 {
 const reduceToJS = (h, m) => Math.floor((h * m) / 2 ** 32); /* exact: under 2^48 */
 
 /**
- * FeistelPerm: a keyed Feistel network, restricted to [0, n).
+ * FeistelPerm: a keyed Feistel network on a domain fitted to n, restricted to
+ * [0, n).
  *
- * An index splits into a left half L and a right half R, x = L * 2^rBits + R.
- * Rounds alternate: even rounds update L from a hash of R, odd rounds R from a
- * hash of L. Let b be the bit width of n - 1, but at least 8 (as in Thrust's
- * shuffle): on narrower domains a half has so few values that 8 rounds are
- * visibly non-uniform (misc/bijection_quality.mjs small). R has ceil(b/2) bits.
- * halves chooses the size of L, and so the domain:
+ * An index splits into a left half L of lSize values and a right half R of
+ * 2^rBits: x = L * 2^rBits + R. Rounds alternate, each adding a hash of one
+ * half to the other: even rounds L = (L + F(R)) mod lSize, odd rounds
+ * R = (R + F(L)) mod 2^rBits.
  *
- *   "fitted" (default)  just enough to cover n: lSize = ceil(n / 2^rBits), so
- *                       the domain exceeds n by less than 2^rBits, about
- *                       sqrt(n), and cycle walking almost never takes a second
- *                       step. L is updated by addition mod lSize. (Black and
- *                       Rogaway, "Ciphers with Arbitrary Finite Domains",
- *                       CT-RSA 2002, with one half kept a power of two so that
- *                       splitting x needs no division.) When n is a power of
- *                       two this is "unbalanced"
- *   "unbalanced"        floor(b/2) bits (as Mitchell et al. do): the domain is
- *                       the next power of two, under 2n. L is updated by XOR
- *   "balanced"          ceil(b/2) bits, the classic network, which swaps its
- *                       halves every round: domain up to 4n
+ * Domain: with b the bit width of n - 1, rBits = ceil(b/2), and lSize is just
+ * enough to cover n, ceil(n / 2^rBits). So the domain exceeds n by less than
+ * 2^rBits, about sqrt(n), and cycle walking almost never takes a second step:
+ * sizes that are not powers of two cost nearly the same as those that are.
+ * (Black and Rogaway, "Ciphers with Arbitrary Finite Domains", CT-RSA 2002,
+ * use a * b >= n in the same way. Here one half stays a power of two, so that
+ * splitting x needs no division.) The domain is never under 256 (b >= 8, as in
+ * Thrust's shuffle): on narrower ones a half has so few values that 8 rounds
+ * are visibly non-uniform (misc/bijection_quality.mjs small).
  *
- * Parity: XORing a half with a function of the other is an even permutation,
- * so a Feistel network on a power-of-two domain can only give even
- * permutations, half of them (NVIDIA/cccl issue #12970). So a last step swaps
- * the values 0 and 1 if a bit drawn from the seed says so.
+ * Parity: the usual XOR, in place of addition, would only ever give even
+ * permutations of a power-of-two domain, half of them (NVIDIA/cccl issue
+ * #12970). Adding an odd number mod 2^k is an odd permutation of the half, so
+ * with addition each seed is as likely to give an odd permutation as an even.
  *
  * Round functions (a half and a 32-bit round key to 32 bits):
  *   "triple32" (default)  triple32(half ^ key): 3 multiplies, 4 xorshifts
@@ -526,38 +522,22 @@ export class FeistelPerm extends BijectionPerm {
     if (!(this.roundFunction in FEISTEL_ROUND_FUNCTIONS)) {
       throw new Error(`FeistelPerm: unknown round function ${this.roundFunction}`);
     }
-    this.halves ??= "fitted";
-    const b = Math.max(8, bitWidth(this.n - 1));
-    this.rBits = Math.ceil(b / 2);
-    switch (this.halves) {
-      case "fitted":
-        this.lSize = Math.ceil(Math.max(this.n, 2 ** 8) / 2 ** this.rBits);
-        break;
-      case "unbalanced":
-        this.lSize = 2 ** Math.floor(b / 2);
-        break;
-      case "balanced":
-        this.lSize = 2 ** this.rBits;
-        break;
-      default:
-        throw new Error(`FeistelPerm: unknown halves ${this.halves}`);
-    }
+    this.rBits = Math.ceil(Math.max(8, bitWidth(this.n - 1)) / 2);
+    this.lSize = Math.ceil(Math.max(256, this.n) / 2 ** this.rBits);
     this.params = new UniformStruct("FeistelParams", {
       n: "u32",
       rounds: "u32",
       lSize: "u32",
       rBits: "u32",
-      swap01: "u32" /* 1: swap the values 0 and 1 at the end */,
     });
     this.config = {
       roundFunction: this.roundFunction,
       rounds: this.rounds,
-      halves: this.halves,
       mode: this.mode,
       gather: this.gather,
       domain: this.domain,
     };
-    if (!("label" in args)) this.label += this.makeParamString(["roundFunction", "rounds", "halves", "mode", "gather"]);
+    if (!("label" in args)) this.label += this.makeParamString(["roundFunction", "rounds", "mode", "gather"]);
   }
   get domain() {
     return this.lSize * 2 ** this.rBits;
@@ -565,45 +545,33 @@ export class FeistelPerm extends BijectionPerm {
   get roundKeys() {
     return (this._keys ??= Uint32Array.from({ length: this.rounds }, (_, r) => pmRandJS(this.seed, r, 0x6a09e667)));
   }
-  get swap01() {
-    return pmRandJS(this.seed, 0, 0x3c6ef372) & 1;
-  }
   get parameters() {
-    const { n, rounds, lSize, rBits, swap01 } = this;
+    const { n, rounds, lSize, rBits } = this;
     return {
       params: this.params,
-      values: { n, rounds, lSize, rBits, swap01 },
+      values: { n, rounds, lSize, rBits },
     };
   }
-  /* A balanced round is also defined to swap the halves. Updating them in turn
-   * needs no swaps, but after an odd number of rounds the halves are the
-   * other way around. */
-  get endsSwapped() {
-    return this.halves === "balanced" && this.rounds % 2 === 1;
+  /** lSize is a power of two and F's low bits are good: L can be masked */
+  get masksL() {
+    return isPowerOfTwo(this.lSize) && FEISTEL_ROUND_FUNCTIONS[this.roundFunction].lowBitsMixed;
   }
   bijectionWGSL() {
     const F = FEISTEL_ROUND_FUNCTIONS[this.roundFunction];
-    /* half ^= hash, cut to the half's power-of-two size by lCut or rCut: a
-     * mask or a shift, computed once, before the loop */
-    const cut = (bits) => (F.highBits ? `32u - ${bits}` : `(1u << ${bits}) - 1u`);
-    const xorHash = (half, hash, by) => `${half} ^= ${hash} ${F.highBits ? ">>" : "&"} ${by};`;
-    const updateL = (key) => {
-      const hash = F.wgsl("R", key);
-      return isPowerOfTwo(this.lSize)
-        ? xorHash("L", hash, "lCut")
-        : /* L = (L + hash) mod lSize; L - lSize wraps to a large value when L < lSize */
-          `L += reduceTo(${hash}, bp.lSize); L = min(L, L - bp.lSize);`;
-    };
-    const updateR = (key) => xorHash("R", F.wgsl("L", key), "rCut");
+    const updateL = (key) =>
+      this.masksL
+        ? `L = (L + ${F.wgsl("R", key)}) & (bp.lSize - 1u);`
+        : /* L - lSize wraps to a large value when L < lSize, so min() is the mod */
+          `L += reduceTo(${F.wgsl("R", key)}, bp.lSize); L = min(L, L - bp.lSize);`;
+    const updateR = (key) =>
+      `R = (R + ${F.lowBitsMixed ? F.wgsl("L", key) : `(${F.wgsl("L", key)} >> (32u - bp.rBits))`}) & rMask;`;
     return /* wgsl */ `
 ${randomBitsWGSL(null)}
 ${REDUCE_WGSL}
 fn bijection(x: u32) -> u32 {
-  let lBits = countTrailingZeros(bp.lSize); /* used if lSize is a power of two */
-  let lCut = ${cut("lBits")};
-  let rCut = ${cut("bp.rBits")};
+  let rMask = (1u << bp.rBits) - 1u;
   var L = x >> bp.rBits;
-  var R = x & ((1u << bp.rBits) - 1u);
+  var R = x & rMask;
   /* two rounds per iteration, so no round tests which half it updates */
   var r = 0u;
   for (; r + 1u < bp.rounds; r += 2u) {
@@ -613,24 +581,25 @@ fn bijection(x: u32) -> u32 {
   if (r < bp.rounds) { /* an odd number of rounds */
     ${updateL("r")}
   }
-  let y = ${this.endsSwapped ? "(R << lBits) | L" : "(L << bp.rBits) | R"};
-  return y ^ select(0u, bp.swap01, y < 2u);
+  return (L << bp.rBits) | R;
 }`;
   }
   bijectionJS(x) {
     const F = FEISTEL_ROUND_FUNCTIONS[this.roundFunction];
-    const { lSize, rBits } = this;
+    const { lSize, rBits, masksL } = this;
     const rSize = 2 ** rBits;
-    const cut = (hash, size) => (F.highBits ? reduceToJS(hash, size) : hash % size);
     let L = Math.floor(x / rSize),
       R = x % rSize;
     this.roundKeys.forEach((key, r) => {
-      if (r % 2 === 1) R ^= cut(F.js(L, key), rSize);
-      else if (isPowerOfTwo(lSize)) L ^= cut(F.js(R, key), lSize);
-      else L = (L + reduceToJS(F.js(R, key), lSize)) % lSize;
+      if (r % 2 === 0) {
+        const hash = F.js(R, key);
+        L = (L + (masksL ? hash : reduceToJS(hash, lSize))) % lSize;
+      } else {
+        const hash = F.js(L, key);
+        R = (R + (F.lowBitsMixed ? hash : reduceToJS(hash, rSize))) % rSize;
+      }
     });
-    const y = this.endsSwapped ? R * lSize + L : L * rSize + R;
-    return y < 2 ? y ^ this.swap01 : y;
+    return L * rSize + R;
   }
 }
 
